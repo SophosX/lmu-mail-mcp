@@ -1,0 +1,27 @@
+# LMU-Mail-Bruecke - Konfiguration (keine Geheimnisse hier!)
+public_url = "https://lmu-mail.alexanderfesl.com"
+listen_host = "127.0.0.1"
+listen_port = 8095
+db_path = "/var/lib/lmu-mail-mcp/state.db"
+service_name = "LMU-Mail-Bruecke"
+
+# Betreiberangaben fuer Impressum/Datenschutz (bitte ausfuellen, bevor der Dienst geteilt wird)
+operator_name = ""
+operator_address = ""
+operator_contact = ""
+
+# Beschaeftigten-Postfaecher (@lmu.de, Exchange). Standard: aus, weil die LMU die Weitergabe
+# dienstlicher E-Mails an private Dienste untersagt. Nur nach Klaerung mit der LMU einschalten.
+enable_staff = false
+
+# Leer = alle @campus.lmu.de-Adressen duerfen sich verbinden. Sonst nur die gelisteten.
+allowed_emails = []
+
+[limits]
+send_per_hour = 20
+send_per_day = 100
+max_recipients = 20
+max_attachment_mb = 10
+access_token_ttl_s = 3600
+refresh_token_ttl_days = 90
+audit_retention_days = 30

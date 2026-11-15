@@ -1,0 +1,10 @@
+[Unit]
+Description=LMU-Mail-Bruecke Selbsttest alle 15 Minuten
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

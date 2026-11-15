@@ -1,0 +1,135 @@
+"""Konfiguration. Nicht-geheime Einstellungen kommen aus /etc/lmu-mail-mcp/config.toml.
+
+Es gibt bewusst keine globalen Zugangsdaten: Jede Person meldet sich mit ihrem
+eigenen LMU-Konto an, das Passwort wird nur verschluesselt (Schluessel im Token
+des Clients) abgelegt.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CONFIG_PATH = Path(os.environ.get("LMU_MAIL_CONFIG", "/etc/lmu-mail-mcp/config.toml"))
+
+SCOPE_READ = "mail:read"
+SCOPE_ORGANIZE = "mail:organize"
+SCOPE_SEND = "mail:send"
+ALL_SCOPES = [SCOPE_READ, SCOPE_ORGANIZE, SCOPE_SEND]
+SCOPE_LABELS = {
+    SCOPE_READ: "E-Mails und Ordner lesen und durchsuchen",
+    SCOPE_ORGANIZE: "E-Mails markieren, verschieben, in den Papierkorb legen, Ordner anlegen, Entwuerfe speichern",
+    SCOPE_SEND: "E-Mails in deinem Namen versenden, beantworten und weiterleiten",
+}
+
+
+@dataclass(frozen=True)
+class Profile:
+    key: str
+    label: str
+    imap_host: str
+    imap_port: int
+    smtp_host: str
+    smtp_port: int
+    # Platzhalter: {email}, {kennung}
+    imap_user_candidates: tuple[str, ...]
+    smtp_user_candidates: tuple[str, ...]
+    requires_kennung: bool
+
+
+PROFILES: dict[str, Profile] = {
+    # Quelle: LRZ "Mailservice fuer Studierende der LMU Muenchen (CampusLMU)"
+    "student": Profile(
+        key="student",
+        label="Studierende (@campus.lmu.de, LRZ-Mailserver)",
+        imap_host="studlmu.lrz.de",
+        imap_port=993,
+        smtp_host="postout.lrz.de",
+        smtp_port=587,
+        imap_user_candidates=("{email}", "{kennung}"),
+        smtp_user_candidates=("{email}", "{kennung}"),
+        requires_kennung=False,
+    ),
+    # Quelle: LRZ "Thunderbird und andere IMAP-Clients" (Exchange)
+    "staff": Profile(
+        key="staff",
+        label="Beschaeftigte (@lmu.de, LRZ-Exchange)",
+        imap_host="xmail.mwn.de",
+        imap_port=993,
+        smtp_host="postout.lrz.de",
+        smtp_port=587,
+        imap_user_candidates=("ads\\{kennung}",),
+        smtp_user_candidates=("{kennung}",),
+        requires_kennung=True,
+    ),
+}
+
+
+def profile_for_email(email: str) -> Profile | None:
+    domain = email.rsplit("@", 1)[-1].lower().strip()
+    if domain == "campus.lmu.de":
+        return PROFILES["student"]
+    if domain in ("lmu.de", "uni-muenchen.de") or domain.endswith(".lmu.de") or domain.endswith(".uni-muenchen.de"):
+        return PROFILES["staff"]
+    return None
+
+
+@dataclass
+class Limits:
+    send_per_hour: int = 20
+    send_per_day: int = 100
+    max_recipients: int = 20
+    max_attachment_mb: int = 10
+    access_token_ttl_s: int = 3600
+    refresh_token_ttl_days: int = 90
+    api_key_ttl_days: int = 365
+    audit_retention_days: int = 30
+    login_failures_per_ip_15min: int = 10
+    login_failures_per_email_15min: int = 5
+
+
+@dataclass
+class Config:
+    public_url: str = "https://lmu-mail.alexanderfesl.com"
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 8095
+    db_path: str = "/var/lib/lmu-mail-mcp/state.db"
+    service_name: str = "LMU-Mail-Bruecke"
+    operator_name: str = ""
+    operator_address: str = ""
+    operator_contact: str = ""
+    enable_staff: bool = False
+    allowed_emails: list[str] = field(default_factory=list)  # leer = alle erlaubten Domains
+    limits: Limits = field(default_factory=Limits)
+
+    @property
+    def mcp_url(self) -> str:
+        return self.public_url.rstrip("/") + "/mcp"
+
+    @property
+    def hostname(self) -> str:
+        return self.public_url.split("://", 1)[-1].split("/", 1)[0]
+
+    def profile_allowed(self, profile: Profile) -> bool:
+        return profile.key == "student" or (profile.key == "staff" and self.enable_staff)
+
+    def email_allowed(self, email: str) -> bool:
+        if not self.allowed_emails:
+            return True
+        return email.lower() in {e.lower() for e in self.allowed_emails}
+
+
+def load_config(path: Path = CONFIG_PATH) -> Config:
+    cfg = Config()
+    if path.exists():
+        data = tomllib.loads(path.read_text())
+        limits = data.pop("limits", {}) or {}
+        for k, v in data.items():
+            if hasattr(cfg, k):
+                setattr(cfg, k, v)
+        for k, v in limits.items():
+            if hasattr(cfg.limits, k):
+                setattr(cfg.limits, k, v)
+    return cfg

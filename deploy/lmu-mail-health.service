@@ -1,0 +1,6 @@
+[Unit]
+Description=LMU-Mail-Bruecke Selbsttest
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/lmu-mail-admin health --notify

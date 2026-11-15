@@ -1,0 +1,43 @@
+[Unit]
+Description=LMU-Mail-Bruecke (MCP-Server fuer LMU-Postfaecher)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lmumail
+Group=lmumail
+WorkingDirectory=/var/lib/lmu-mail-mcp
+ExecStart=/opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.server
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+# Haertung
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/lmu-mail-mcp
+UMask=0077
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target
