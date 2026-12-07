@@ -402,8 +402,19 @@ Header: Authorization: Bearer {e(key)}</pre>
 <h2>Was dieser Dienst tut</h2>
 <p>Der Dienst verbindet dein LMU-Postfach mit KI-Assistenten deiner Wahl. Er greift per IMAP/SMTP auf die
 Mailserver des LRZ zu – nur dann, wenn ein von dir verbundener Assistent eine Aktion ausfuehrt.</p>
+<h2>Stundenplan (Medizin)</h2>
+<p>Auf Anfrage deines Assistenten liest der Dienst deinen Stundenplan aus dem Campusportal der Medizinischen
+Fakultaet (OC). Das OC ist nur aus dem Muenchner Wissenschaftsnetz erreichbar. Deshalb meldet sich der Dienst mit
+deinen LMU-Zugangsdaten im VPN-Portal des LRZ an, legt dort eine VPN-Konfiguration mit dem Namen
+„LMU-Bruecke …“ an (90 Tage gueltig, du siehst und loeschst sie unter
+<a href="https://lmu.eduvpn.lrz.de">lmu.eduvpn.lrz.de</a>) und baut darueber nur fuer die Sekunden des Abrufs einen
+Tunnel auf. Ueber den Tunnel meldet er sich im OC an und liest deinen persoenlichen iCal-Link aus. VPN-Konfiguration
+und iCal-Link werden wie das Passwort verschluesselt gespeichert; die Termine werden nur bis zu
+{self.cfg.calendar_cache_minutes} Minuten im Arbeitsspeicher gehalten. Das LRZ erlaubt nur wenige aktive
+VPN-Konfigurationen pro Person; der Dienst loescht deshalb seine eigenen veralteten Konfigurationen selbst.</p>
 <h2>Welche Daten gespeichert werden</h2><ul>
-<li><b>Zugangsdaten:</b> E-Mail-Adresse, Benutzername und Passwort. Das Passwort wird mit AES-256-GCM
+<li><b>Zugangsdaten:</b> E-Mail-Adresse, Benutzername und Passwort (bei Nutzung des Stundenplans zusaetzlich
+VPN-Konfiguration und iCal-Link). Das Passwort wird mit AES-256-GCM
 verschluesselt; der Schluessel ist ausschliesslich in den Tokens des verbundenen Dienstes enthalten (Tokens selbst
 speichern wir nur als Hash). Mit Widerruf der Verbindung wird alles geloescht.</li>
 <li><b>Zugriffsprotokoll:</b> Zeitpunkt, verbundener Dienst, Art der Aktion und Metadaten wie Ordnername oder Anzahl

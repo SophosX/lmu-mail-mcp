@@ -19,7 +19,8 @@ SCOPE_ORGANIZE = "mail:organize"
 SCOPE_SEND = "mail:send"
 ALL_SCOPES = [SCOPE_READ, SCOPE_ORGANIZE, SCOPE_SEND]
 SCOPE_LABELS = {
-    SCOPE_READ: "E-Mails und Ordner lesen und durchsuchen",
+    SCOPE_READ: "E-Mails und Ordner lesen und durchsuchen; Stundenplan aus dem OC der Medizin lesen (ueber dein "
+                "LRZ-VPN, das der Dienst dafuer mit deinen Zugangsdaten einrichtet)",
     SCOPE_ORGANIZE: "E-Mails markieren, verschieben, in den Papierkorb legen, Ordner anlegen, Entwuerfe speichern",
     SCOPE_SEND: "E-Mails in deinem Namen versenden, beantworten und weiterleiten",
 }
@@ -102,6 +103,11 @@ class Config:
     operator_contact: str = ""
     enable_staff: bool = False
     allowed_emails: list[str] = field(default_factory=list)  # leer = alle erlaubten Domains
+    # Stundenplan (OC der Medizinischen Fakultaet) ueber das LRZ-eduVPN des jeweiligen Nutzers
+    enable_calendar: bool = True
+    eduvpn_profile: str = "lmu-split-wg_wireguard+udp"
+    calendar_cache_minutes: int = 30
+    calendar_max_parallel: int = 3
     limits: Limits = field(default_factory=Limits)
 
     @property

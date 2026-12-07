@@ -62,3 +62,12 @@ def encrypt_secret(data_key: bytes, secret: str, grant_id: str) -> bytes:
 
 def decrypt_secret(data_key: bytes, blob: bytes, grant_id: str) -> str:
     return _open(data_key, blob, b"pw:" + grant_id.encode()).decode()
+
+
+def encrypt_blob(data_key: bytes, plaintext: str, grant_id: str, purpose: str) -> bytes:
+    """Weitere Geheimnisse einer Verbindung (VPN-Zugang, Kalender-Link) - gleicher Datenschluessel wie das Passwort."""
+    return _seal(data_key, plaintext.encode(), f"{purpose}:{grant_id}".encode())
+
+
+def decrypt_blob(data_key: bytes, blob: bytes, grant_id: str, purpose: str) -> str:
+    return _open(data_key, blob, f"{purpose}:{grant_id}".encode()).decode()

@@ -17,6 +17,12 @@ enable_staff = false
 # Leer = alle @campus.lmu.de-Adressen duerfen sich verbinden. Sonst nur die gelisteten.
 allowed_emails = []
 
+# Stundenplan (OC Medizin) ueber das LRZ-eduVPN des jeweiligen Nutzers
+enable_calendar = true
+eduvpn_profile = "lmu-split-wg_wireguard+udp"
+calendar_cache_minutes = 30
+calendar_max_parallel = 3
+
 [limits]
 send_per_hour = 20
 send_per_day = 100

@@ -1,11 +1,12 @@
 # LMU-Mail-Bruecke
 
 MCP-Server, ueber den **jede Person mit LMU-Postfach (@campus.lmu.de)** ihr eigenes Postfach mit
-KI-Assistenten (claude.ai, ChatGPT, Claude Code, n8n, eigene Agenten) verbinden kann.
+KI-Assistenten (claude.ai, ChatGPT, Claude Code, n8n, eigene Agenten) verbinden kann. Medizin-Studierende bekommen
+zusaetzlich ihren **Stundenplan aus dem OC** (Campusportal der Medizinischen Fakultaet) - ohne eigene Einrichtung.
 Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Streamable HTTP)
 
 ## Architektur
-- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 18 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
+- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 21 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
 - `oauth.py` – eigener OAuth-2.1-Autorisierungsserver (DCR, PKCE, Refresh-Rotation, Widerruf) + API-Schluessel
 - `web.py` – Anmeldeseite `/connect` (LMU-Login + Rechteauswahl), Portal `/konto`, `/datenschutz`, `/impressum`
 - `mailbox.py` – IMAP/SMTP (Studierende: studlmu.lrz.de / postout.lrz.de; Beschaeftigte: xmail.mwn.de, standardmaessig AUS)
@@ -13,9 +14,28 @@ Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Strea
   DB-/Snapshot-Diebstahl allein verraet keine Passwoerter. Tokens nur als SHA-256 gespeichert.
 - `store.py` – SQLite `/var/lib/lmu-mail-mcp/state.db` (Verbindungen, Tokens, Audit 30 Tage, Limits)
 
+- `kalender.py` + `mwn.py` + Root-Helfer `deploy/lmu-wg-helper` – Stundenplan, siehe unten
+
 Rechte (Scopes): `mail:read`, `mail:organize` (markieren/verschieben/Papierkorb/Ordner/Entwuerfe), `mail:send`.
 Schutz: kein endgueltiges Loeschen, Versandlimit 20/h + 100/Tag, max. 20 Empfaenger, Sicherheitshinweis gegen
 Prompt-Injection in jeder Lese-Antwort, Brute-Force-Sperre (5 Fehlversuche/15 min je Adresse), nginx-Rate-Limits.
+
+## Stundenplan (OC) ueber das LRZ-VPN des jeweiligen Nutzers
+Das OC (`www.oc.med.uni-muenchen.de`) ist nur aus dem MWN erreichbar (sonst 403). Pro Verbindung, nur waehrend einer
+Tool-Anfrage (nur dann ist das Passwort entschluesselbar):
+1. VPN-Zugang laden; fehlt er/laeuft er < 1 Tag ab: SAML-Login (lmuidp.lrz.de) im LRZ-eduVPN-Portal
+   `lmu.eduvpn.lrz.de`, WireGuard-Konfiguration `LMU-Bruecke <Label> <grant-id[2:8]>` anlegen (90 Tage). **LRZ-Limit:
+   max. 3 aktive manuelle Konfigurationen/Person** -> vorher eigene alte (gleiche Kennung) und verwaiste
+   (Verbindung existiert nicht mehr) loeschen, notfalls die aelteste andere Bruecken-Konfiguration; fremde nie.
+2. `lmu-wg-helper` (root, socket-aktiviert `/run/lmu-wg-helper.sock`, nur Gruppe lmumail) baut `lmuwg-<8hex>` auf:
+   Adresse `noprefixroute`, Route nur in eigener Tabelle 51000+, `ip rule from <tunnel-ip>` (pref 5100). Nur Sockets,
+   die sich an die Tunnel-IP binden, laufen durchs VPN - Rest des Servers unberuehrt. Abbau direkt nach dem Abruf;
+   Verwaistes > 10 min raeumt der Helfer selbst auf. Eingaben streng geprueft (Endpoint nur `*.lrz.de`).
+3. iCal-Feed laden; Link unbekannt/ungueltig -> SAML-Login (login.lmu.de, inkl. Zwischenseite "Recovery-Adresse")
+   im OC durch den Tunnel, Link aus `#ical_feed_url` auf `/de/oc_event/scheduler`.
+4. Termine 30 min im RAM; VPN-Konfig + Feed-Link AES-GCM mit dem Datenschluessel der Verbindung in Tabelle `calendars`.
+Tools: `list_calendar_events`, `search_calendar_events`, `calendar_status` (Scope `mail:read`). Ersteinrichtung ~10-20 s.
+Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.
 
 ## Betrieb
 ```bash
@@ -30,9 +50,13 @@ Konfiguration: `/etc/lmu-mail-mcp/config.toml` (Vorlage `deploy/config.example.t
 Backup: nicht noetig – DB enthaelt nur verschluesselte, ohnehin widerrufbare Verbindungen (Verlust = neu verbinden).
 
 ## Test
-`tests/e2e_greenmail.py` – kompletter OAuth-Ablauf + alle Tools gegen GreenMail (Docker), Anleitung im Kopf der Datei.
+`tests/e2e_greenmail.py` – kompletter OAuth-Ablauf + alle Mail-Tools gegen GreenMail (Docker), Anleitung im Kopf der Datei.
+`tests/test_kalender.py` – offline: iCal-Parser, Zeitfilter, WireGuard-/Portal-Parsing, Feed-URL-Pruefung.
 
 ## Update
+Root-Helfer bei Aenderung: `install -m 0755 deploy/lmu-wg-helper /usr/local/sbin/` (Units `deploy/lmu-wg-helper.socket`,
+`deploy/lmu-wg-helper@.service` nach `/etc/systemd/system/`, `systemctl enable --now lmu-wg-helper.socket`;
+braucht `wireguard-tools`).
 ```bash
 /opt/lmu-mail-mcp/venv/bin/pip install -r requirements.txt   # Versionen gepinnt
 systemctl restart lmu-mail-mcp && lmu-mail-admin health

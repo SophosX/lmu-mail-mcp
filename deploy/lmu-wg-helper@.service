@@ -1,0 +1,20 @@
+[Unit]
+Description=Root-Helfer der LMU-Bruecke (WireGuard-Tunnel ins MWN)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lmu-wg-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=40
+# Braucht nur Netzwerk-Admin-Rechte
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/lmu-wg-helper
+RuntimeDirectory=lmu-wg-helper
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0700

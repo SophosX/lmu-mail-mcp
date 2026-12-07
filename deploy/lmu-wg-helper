@@ -1,0 +1,203 @@
+#!/usr/bin/python3 -I
+"""Root-Helfer der LMU-Bruecke: kurzlebige WireGuard-Tunnel ins MWN (LRZ-eduVPN), einer pro Nutzer-Verbindung.
+
+Laeuft socket-aktiviert (lmu-wg-helper.socket, Accept=yes) als root; nur die Gruppe lmumail darf verbinden.
+Protokoll: eine JSON-Zeile rein, eine JSON-Zeile raus.
+
+  {"action": "up", "name": "<8 hex>", "private_key": "...", "address": "10.1.2.3/24",
+   "peer_public_key": "...", "endpoint": "host.lrz.de:51820", "allowed_ips": ["141.84.0.0/16", ...],
+   "preshared_key": "..." (optional)}                      -> {"ok": true, "source_ip": "10.1.2.3"}
+  {"action": "down", "name": "<8 hex>"}                    -> {"ok": true}
+
+Isolation: Das Interface bekommt seine Adresse ohne Praefix-Route (noprefixroute), es gibt keine Route in der
+Haupttabelle. Nur Pakete MIT der Tunnel-Adresse als Absender (Programm bindet sich explizit daran) werden per
+"ip rule from <adresse>" in eine eigene Tabelle mit Default-Route ins Interface geleitet. Der restliche Server
+(Webdienste, Docker, Tailscale, DNS) merkt davon nichts.
+"""
+
+import base64
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+PREFIX = "lmuwg-"
+TABLE_BASE = 51000
+TABLE_SLOTS = 200
+RULE_PREF = 5100            # vor den Tailscale-Regeln (5210+), betrifft nur Pakete mit Tunnel-Absender
+MAX_AGE_S = 600             # Tunnel, die laenger leben, gelten als verwaist und werden aufgeraeumt
+STATE_DIR = "/run/lmu-wg-helper"
+ENDPOINT_RE = re.compile(r"^([a-z0-9-]+(\.[a-z0-9-]+)*\.lrz\.de):(\d{1,5})$")
+NAME_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+class Fail(Exception):
+    pass
+
+
+def run(*args, input_data=None, check=True):
+    p = subprocess.run(list(args), input=input_data, capture_output=True, text=True, timeout=20)
+    if check and p.returncode != 0:
+        raise Fail(f"{args[0]} {args[1] if len(args) > 1 else ''}: {p.stderr.strip()[:200]}")
+    return p.stdout
+
+
+def wg_key(v, what):
+    if not isinstance(v, str) or len(v) != 44:
+        raise Fail(f"{what} ungueltig")
+    try:
+        if len(base64.b64decode(v, validate=True)) != 32:
+            raise ValueError
+    except Exception:
+        raise Fail(f"{what} ungueltig")
+    return v
+
+
+def iface(name):
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise Fail("name ungueltig")
+    return PREFIX + name
+
+
+def existing():
+    out = run("ip", "-o", "link", "show", "type", "wireguard", check=False)
+    return [m.group(1) for m in re.finditer(r"^\d+:\s+(" + PREFIX + r"[0-9a-f]{8})[:@]", out, re.M)]
+
+
+def rules():
+    """[(table, source_ip)] aller Helfer-Regeln."""
+    out = run("ip", "-4", "rule", "list", "pref", str(RULE_PREF), check=False)
+    return [(int(m.group(2)), m.group(1)) for m in re.finditer(r"from (\S+) lookup (\d+)", out)]
+
+
+def down(dev):
+    stamp = os.path.join(STATE_DIR, dev)
+    table = None
+    try:
+        table = int(open(stamp).read().split()[1])
+    except Exception:
+        pass
+    addrs = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", run("ip", "-4", "-o", "addr", "show", "dev", dev, check=False))
+    for t, src in rules():
+        if src in addrs or t == table:
+            run("ip", "-4", "rule", "del", "pref", str(RULE_PREF), "from", src, "lookup", str(t), check=False)
+            run("ip", "-4", "route", "flush", "table", str(t), check=False)
+    run("ip", "link", "del", dev, check=False)
+    try:
+        os.unlink(stamp)
+    except FileNotFoundError:
+        pass
+
+
+def reap_stale():
+    now = time.time()
+    for dev in existing():
+        try:
+            created = float(open(os.path.join(STATE_DIR, dev)).read().split()[0])
+        except Exception:
+            created = 0
+        if now - created > MAX_AGE_S:
+            down(dev)
+    # Regeln ohne Interface (z. B. nach Absturz)
+    live = set()
+    for dev in existing():
+        live.update(re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", run("ip", "-4", "-o", "addr", "show", "dev", dev,
+                                                                    check=False)))
+    for t, src in rules():
+        if src not in live:
+            run("ip", "-4", "rule", "del", "pref", str(RULE_PREF), "from", src, "lookup", str(t), check=False)
+            run("ip", "-4", "route", "flush", "table", str(t), check=False)
+
+
+def up(req):
+    dev = iface(req.get("name"))
+    priv = wg_key(req.get("private_key"), "private_key")
+    pub = wg_key(req.get("peer_public_key"), "peer_public_key")
+    psk = req.get("preshared_key")
+    if psk is not None:
+        psk = wg_key(psk, "preshared_key")
+    try:
+        addr = ipaddress.ip_interface(req.get("address", ""))
+    except ValueError:
+        raise Fail("address ungueltig")
+    if addr.version != 4 or not addr.ip.is_private:
+        raise Fail("address muss eine private IPv4-Adresse sein")
+    m = ENDPOINT_RE.match(str(req.get("endpoint", "")).lower())
+    if not m or not (1 <= int(m.group(3)) <= 65535):
+        raise Fail("endpoint muss ein *.lrz.de-Host sein")
+    allowed = req.get("allowed_ips")
+    if not isinstance(allowed, list) or not allowed or len(allowed) > 64:
+        raise Fail("allowed_ips ungueltig")
+    nets = []
+    for a in allowed:
+        try:
+            nets.append(str(ipaddress.ip_network(a, strict=False)))
+        except (ValueError, TypeError):
+            raise Fail("allowed_ips ungueltig")
+    src = str(addr.ip)
+
+    reap_stale()
+    if dev in existing():
+        down(dev)
+    used_tables = {t for t, _ in rules()}
+    if src in {s for _, s in rules()}:
+        raise Fail("Tunnel-Adresse wird bereits von einer anderen Verbindung benutzt")
+    if run("ip", "-4", "-o", "addr", "show", "to", src, check=False).strip():
+        raise Fail("Tunnel-Adresse kollidiert mit einer vorhandenen Adresse")
+    table = next((TABLE_BASE + i for i in range(TABLE_SLOTS) if TABLE_BASE + i not in used_tables), None)
+    if table is None:
+        raise Fail("zu viele gleichzeitige Tunnel")
+
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(STATE_DIR, dev), "w") as f:
+        f.write(f"{time.time()} {table}\n")
+    try:
+        run("ip", "link", "add", dev, "type", "wireguard")
+        run("wg", "set", dev, "private-key", "/dev/stdin", input_data=priv + "\n")
+        run("wg", "set", dev, "peer", pub, "endpoint", m.group(0), "allowed-ips", ",".join(nets))
+        if psk:
+            run("wg", "set", dev, "peer", pub, "preshared-key", "/dev/stdin", input_data=psk + "\n")
+        run("ip", "-4", "addr", "add", str(addr), "dev", dev, "noprefixroute")
+        run("ip", "link", "set", "mtu", "1380", "up", "dev", dev)
+        run("ip", "-4", "route", "add", "default", "dev", dev, "table", str(table))
+        run("ip", "-4", "rule", "add", "pref", str(RULE_PREF), "from", src, "lookup", str(table))
+    except Exception:
+        down(dev)
+        raise
+    return {"ok": True, "source_ip": src, "interface": dev}
+
+
+def main():
+    line = sys.stdin.readline(65536)
+    try:
+        req = json.loads(line)
+        if not isinstance(req, dict):
+            raise Fail("Anfrage ungueltig")
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        with open(os.path.join(STATE_DIR, ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            action = req.get("action")
+            if action == "up":
+                res = up(req)
+            elif action == "down":
+                down(iface(req.get("name")))
+                res = {"ok": True}
+            elif action == "reap":
+                reap_stale()
+                res = {"ok": True}
+            else:
+                raise Fail("unbekannte Aktion")
+    except Fail as ex:
+        res = {"ok": False, "error": str(ex)}
+    except Exception as ex:  # noqa: BLE001
+        res = {"ok": False, "error": f"interner Fehler: {type(ex).__name__}"}
+    sys.stdout.write(json.dumps(res) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

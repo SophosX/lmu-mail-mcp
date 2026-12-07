@@ -1,0 +1,13 @@
+[Unit]
+Description=Root-Helfer der LMU-Bruecke (WireGuard-Tunnel ins MWN) - Socket
+
+[Socket]
+ListenStream=/run/lmu-wg-helper.sock
+SocketUser=root
+SocketGroup=lmumail
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

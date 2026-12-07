@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS sends (
 CREATE TABLE IF NOT EXISTS login_failures (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, ip TEXT, email TEXT);
 CREATE TABLE IF NOT EXISTS blocked (email TEXT PRIMARY KEY, reason TEXT, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS calendars (
+    grant_id TEXT PRIMARY KEY, enc_vpn BLOB, vpn_expires REAL, enc_feed BLOB,
+    status TEXT, detail TEXT, last_fetch REAL, events INTEGER, updated REAL);
 """
 
 
@@ -157,6 +160,7 @@ class Store:
     def delete_grant(self, grant_id: str) -> None:
         with self._lock:
             self._db.execute("DELETE FROM tokens WHERE grant_id=?", (grant_id,))
+            self._db.execute("DELETE FROM calendars WHERE grant_id=?", (grant_id,))
             self._db.execute("DELETE FROM grants WHERE id=?", (grant_id,))
 
     def delete_user(self, email: str) -> int:
@@ -203,6 +207,23 @@ class Store:
             raise PermissionError("Verbindung nicht gefunden oder widerrufen")
         data_key = crypto.unwrap_key(token, kind, r["wrapped"], grant_id)
         return data_key, crypto.decrypt_secret(data_key, g.enc_password, grant_id)
+
+    # -- Kalender (VPN-Zugang + Feed-Link verschluesselt, Rest nur Status) ----
+    CAL_FIELDS = ("enc_vpn", "vpn_expires", "enc_feed", "status", "detail", "last_fetch", "events")
+
+    def get_calendar(self, grant_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM calendars WHERE grant_id=?", (grant_id,))
+
+    def save_calendar(self, grant_id: str, **fields: Any) -> None:
+        bad = set(fields) - set(self.CAL_FIELDS)
+        if bad:
+            raise ValueError(f"unbekannte Felder: {bad}")
+        with self._lock:
+            self._db.execute("INSERT OR IGNORE INTO calendars (grant_id, updated) VALUES (?,?)", (grant_id, time.time()))
+            if fields:
+                cols = ", ".join(f"{k}=?" for k in fields)
+                self._db.execute(f"UPDATE calendars SET {cols}, updated=? WHERE grant_id=?",
+                                 (*fields.values(), time.time(), grant_id))
 
     # -- Portal-Sitzungen ---------------------------------------------------
     def create_session(self, email: str, ttl: int = 1800) -> tuple[str, str]:
@@ -274,6 +295,7 @@ class Store:
                 "DELETE FROM grants WHERE created<? AND id NOT IN (SELECT DISTINCT grant_id FROM tokens)", (now - 3600,)
             )
             self._db.execute("DELETE FROM grants WHERE expires IS NOT NULL AND expires<?", (now,))
+            self._db.execute("DELETE FROM calendars WHERE grant_id NOT IN (SELECT id FROM grants)")
             # Registrierte, aber nie genutzte OAuth-Clients nach 7 Tagen entfernen
             self._db.execute(
                 "DELETE FROM clients WHERE created<? AND client_id NOT IN "

@@ -158,12 +158,28 @@ def _smtp_ok(host: str, port: int) -> tuple[bool, str]:
         return False, f"{type(e).__name__}: {e}"
 
 
+def _helper_ok():
+    import socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(20)
+            s.connect("/run/lmu-wg-helper.sock")
+            s.sendall(b'{"action": "reap"}\n')
+            ok = json.loads(s.makefile().readline() or "{}").get("ok")
+        return (bool(ok), "antwortet" if ok else "Fehler")
+    except Exception as e:  # noqa: BLE001
+        return (False, str(e)[:80])
+
+
 def cmd_health(store, cfg, args):
     checks = {
         "lokal /healthz": _http_ok(f"http://{cfg.listen_host}:{cfg.listen_port}/healthz"),
         "oeffentlich /healthz": _http_ok(cfg.public_url.rstrip("/") + "/healthz"),
         "oeffentlich TLS": _tls_ok(cfg.hostname, 443),
     }
+    if cfg.enable_calendar:
+        checks["VPN-Helfer (Socket)"] = _helper_ok()
+        checks["LRZ eduVPN-Portal"] = _tls_ok("lmu.eduvpn.lrz.de", 443)
     for p in PROFILES.values():
         if cfg.profile_allowed(p):
             checks[f"IMAP {p.imap_host}"] = _tls_ok(p.imap_host, p.imap_port)
