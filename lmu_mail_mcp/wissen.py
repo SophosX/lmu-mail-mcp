@@ -102,6 +102,14 @@ class WissenDB:
                                 (url, scope, source, title, text, kind, now, etag, lastmod, h, now))
             return True
 
+    def rows_by_id(self, ids: list[int]) -> dict[int, dict]:
+        if not ids:
+            return {}
+        with self._lock:
+            return {r["id"]: dict(r) for r in self.db.execute(
+                "SELECT id, url, title, scope, source, kind, fetched, modified, lastmod, text FROM docs WHERE id IN (%s)"
+                % ",".join("?" * len(ids)), ids)}
+
     def touch(self, url: str) -> None:
         with self._lock:
             self.db.execute("UPDATE docs SET seen=? WHERE url=?", (time.time(), url))
@@ -220,7 +228,8 @@ jetzt kann kannst kein keine koennen können koennte könnte man mal mehr mein m
 moechte möchte muss musst muessen müssen nach nicht noch nun nur ob oder ohne schon sehr sein seine sich sie sind so
 soll sollte ueber über um und uns unser unter viel viele vielen vom von vor war was weil welche welchem welchen welcher
 welches wenn wer werde werden wie wieder will wir wird wo wohin woher worden wurde wuerde würde zu zum zur zwischen wann
-bekomme bekommen kriege krieg finde gilt gelten mache machen wurden worauf womit wofuer wofür lmu muenchen münchen
+bekomme bekommen kriege krieg finde finden gilt gelten mache machen wurden worauf womit wofuer wofür lmu muenchen münchen
+sehe sehen siehst nehme nehmen gebe geben brauche brauchen braucht steht stehen tun weiss weiß wissen erfahre erfahren
 the a an of to in for is are what how when where who can i do""".split())
 
 SYNONYMS = [
@@ -241,6 +250,18 @@ SYNONYMS = [
     (("approbation",), ["approbation*"]),
 ]
 _SUFFIX = re.compile(r"(ungen|ung|en|er|es|e|n|s|t)$")
+try:
+    import snowballstemmer
+    _STEM = snowballstemmer.stemmer("german")
+except Exception:  # pragma: no cover
+    _STEM = None
+
+
+def _stem(w: str) -> str:
+    if _STEM is not None:
+        st = _STEM.stemWord(w)
+        return st if len(st) >= 4 else w
+    return _SUFFIX.sub("", w) if len(w) >= 6 else w
 
 
 def query_groups(text: str) -> list[list[str]]:
@@ -260,7 +281,7 @@ def query_groups(text: str) -> list[list[str]]:
         if not w or w in seen:
             continue
         seen.add(w)
-        stem = _SUFFIX.sub("", w) if len(w) >= 6 else w
+        stem = _stem(w) if len(w) >= 5 else w
         groups.append([f'"{stem}"*' if len(stem) >= 4 else f'"{w}"'])
     return groups
 
@@ -296,10 +317,27 @@ def extract_html(url: str, page: str) -> tuple[str, str, list[str]]:
     body = re.sub(r"<(script|style|nav|header|footer|noscript|form|svg)\b.*?</\1>", " ", body, flags=re.S | re.I)
     text = html_to_text(body)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    try:   # trafilatura erkennt den Haupttext meist sauberer (ohne Menues/Footer), sonst eigene Extraktion
+        import trafilatura
+        t2 = trafilatura.extract(page, url=url, include_comments=False, include_tables=True, favor_recall=True)
+        if t2 and len(t2) >= max(200, len(text) * 0.4):
+            text = t2.strip()
+    except Exception:
+        pass
     return title, text, links
 
 
 def extract_pdf(data: bytes) -> tuple[str, str]:
+    try:
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument(data)
+        title = (pdf.get_metadata_dict().get("Title") or "").strip()
+        text = "\n".join(pdf[i].get_textpage().get_text_range() for i in range(min(len(pdf), 300)))
+        pdf.close()
+        if text.strip():
+            return title, text.replace("\r\n", "\n").replace("\r", "\n")
+    except Exception:
+        pass
     import logging as _lg
     _lg.getLogger("pypdf").setLevel(_lg.ERROR)
     from pypdf import PdfReader
@@ -378,6 +416,8 @@ def _allowed_url(url: str, src: dict) -> str | None:
     if p.scheme != "https" or any(p.path.lower().endswith(x) for x in SKIP_EXT):
         return None
     if any(d in url for d in src.get("deny", [])):
+        return None
+    if any(re.search(rx, url, re.I) for rx in src.get("deny_regex", [])):
         return None
     is_pdf = p.path.lower().endswith(".pdf")
     if is_pdf and p.netloc in PDF_HOSTS and p.path.startswith(PDF_PATH_OK):

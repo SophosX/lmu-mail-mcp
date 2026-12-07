@@ -54,7 +54,10 @@
       "https://www.lmu.de/de/workspace-fuer-studierende/auslandserfahrung-sammeln/",
       "https://www.lmu.de/de/studium/beratung-und-orientierung/"
     ],
-    "max_pages": 900
+    "max_pages": 900,
+    "deny_regex": [
+      "/career-service/(?![^?#]*medizin)"
+    ]
   },
   {
     "id": "fachschaft",

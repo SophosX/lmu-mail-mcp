@@ -31,6 +31,7 @@ from .downloads import DownloadCache
 from . import telegram as tgm
 from .tgweb import TgWeb
 from . import wissen as wis
+from .hybrid import hybrid_search, vector_search
 from . import oc as ocm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
@@ -438,6 +439,29 @@ class App:
                 "last_checked": dt.datetime.fromtimestamp(h["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")
                 if h["fetched"] else None,
                 "open_with": {"tool": "lmu_wissen_seite", "args": {"url": h["url"]}}}
+
+    def _altfragen_hybrid(self, query: str, scopes: list[str], subject: str | None, limit: int) -> list[dict]:
+        if not scopes:
+            return []
+        fts = self.wissen.search_altfragen(query, scopes, subject=subject, limit=20)
+        vec = vector_search(query, scopes, 40) or []
+        rows = self.wissen.rows_by_id([v["doc_id"] for v in vec])
+        score: dict[str, float] = {}
+        keep: dict[str, dict] = {}
+        for rank, h in enumerate(fts):
+            score[h["url"]] = score.get(h["url"], 0) + 1 / (61 + rank)
+            keep[h["url"]] = h
+        rank = 0
+        for v in vec:
+            r = rows.get(v["doc_id"])
+            if not r:
+                continue
+            if subject and subject.lower() not in (json.loads(r["lastmod"] or "{}").get("subject") or "").lower():
+                continue
+            score[r["url"]] = score.get(r["url"], 0) + 1 / (61 + rank)
+            keep.setdefault(r["url"], r)
+            rank += 1
+        return sorted(keep.values(), key=lambda h: -score[h["url"]])[:limit]
 
     @staticmethod
     def _altfrage(h: dict, short: bool = False) -> dict:
@@ -1317,11 +1341,11 @@ class App:
                 scopes = [x for x in scopes if not x.startswith("altfragen:")]
                 if af_scopes:
                     out["altfragen"] = [self._altfrage(h, short=True) for h in
-                                        self.wissen.search_altfragen(query, af_scopes, subject=None, limit=3)]
+                                        self._altfragen_hybrid(query, af_scopes, None, 3)]
                     if out["altfragen"]:
                         notes.append("Weitere Altfragen gezielt mit altfragen_suche (Filter nach Fach).")
                 raw, seen = [], set()
-                for h in self.wissen.search(query, scopes, limit=limit * 2):
+                for h in hybrid_search(self.wissen, query, scopes, limit=limit * 2):
                     key = (h["title"], (h["snip"] or "")[:120])   # gleiche Seite unter zwei Adressen (…/ und …/index.html)
                     if key not in seen:
                         seen.add(key)
@@ -1380,8 +1404,8 @@ class App:
             g, ctx, client_label = self._grant_ctx(SCOPE_READ)
 
             def work():
-                scopes = self._wissen_scopes(ctx, [], kick=False)
-                hits = self.wissen.search_altfragen(query, scopes, subject=subject, limit=limit)
+                scopes = [x for x in self._wissen_scopes(ctx, [], kick=False) if x.startswith("altfragen:")]
+                hits = self._altfragen_hybrid(query, scopes, subject, limit)
                 return [self._altfrage(h, short=not with_comments) for h in hits]
             res = await anyio.to_thread.run_sync(work)
             self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="altfragen_suche",

@@ -1,0 +1,27 @@
+[Unit]
+Description=LMU-Bruecke: lokaler Embedding-Dienst (semantische Wissenssuche)
+After=network-online.target
+
+[Service]
+Type=simple
+User=lmumail
+Group=lmumail
+Environment=HOME=/var/lib/lmu-mail-mcp
+Environment=HF_HUB_DISABLE_PROGRESS_BARS=1
+Environment=EMBED_THREADS=4
+ExecStart=/opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.embedsvc
+WorkingDirectory=/opt/lmu-mail-mcp
+Restart=always
+RestartSec=10
+Nice=15
+CPUQuota=400%
+MemoryMax=3G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/lmu-mail-mcp
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
