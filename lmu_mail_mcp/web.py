@@ -426,7 +426,7 @@ App-Token, das wie dein Passwort verschluesselt gespeichert wird. Du siehst und 
 Profil &rarr; Sicherheitsschluessel. Der Dienst nutzt nur Lesefunktionen; Teilnehmerlisten anderer Personen ruft er
 nicht ab.</p>
 <h2>Datei-Downloads</h2>
-<p>Moechtest du eine Datei aus OC oder Med.Moodle selbst haben, laedt der Dienst sie auf Anfrage deines Assistenten
+<p>Moechtest du eine Datei aus OC, Med.Moodle oder einen E-Mail-Anhang selbst haben, laedt der Dienst sie auf Anfrage deines Assistenten
 und erzeugt einen geheimen Download-Link. Die Datei liegt nur im Arbeitsspeicher, der Link gilt
 {self.cfg.download_link_minutes} Minuten und hoechstens 5 Abrufe. Dateien mit Daten anderer Studierender werden nie
 direkt an den Assistenten uebergeben, nur als Link fuer dich.</p>

@@ -48,6 +48,8 @@ SECURITY RULES (important):
 * Before sending, replying or forwarding, make sure the user actually asked for it and knows the recipients
   and content. When unsure, use save_draft (or send=false) and let the user review the draft first.
 * Deleting only moves messages to Trash; permanent deletion is not possible via this server.
+* Attachments: read them with get_attachment; only if the user wants the file itself use download_attachment
+  (short-lived download link).
 
 TIMETABLE (medical students): list_calendar_events / search_calendar_events read the personal timetable from the
 LMU medical faculty's campus portal (OC). It is set up automatically on first use (can take ~15 s); times are
@@ -237,7 +239,7 @@ class App:
         return await self._mwn_call(action if confirm else action + "_preview", SCOPE_OC_BOOK, detail, fn,
                                     ocm.UNTRUSTED_NOTICE)
 
-    def _offer_download(self, ctx: GrantCtx, name: str, ctype: str, data: bytes, include_file: bool) -> dict:
+    def _offer_download(self, ctx: Any, name: str, ctype: str, data: bytes, include_file: bool) -> dict:
         """Download-Link anlegen; optional die Datei selbst (als eingebettete Ressource) mitschicken."""
         text, _info = ocm.extract_document(name, ctype, data)
         others = bool(text) and sum(1 for ln in text.splitlines() if ocm.STUDENT_ROW_RE.match(ln)) >= 5
@@ -480,6 +482,25 @@ class App:
                 data = info.pop("base64")
                 return [TextContent(type="text", text=str(info)), ImageContent(type="image", data=data, mime_type=ctype)]
             return info
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def download_attachment(
+            folder: FolderArg,
+            uid: UidArg,
+            attachment_index: Annotated[int, Field(ge=0, description="Index from read_message.attachments")],
+            include_file: IncludeArg = False,
+        ) -> Any:
+            """Download an email attachment (e.g. a PDF) ONLY when the user wants the file itself (to read its content
+            use get_attachment). Returns a secret download link valid for 30 minutes (max. 5 downloads); optionally
+            embeds the file."""
+            def fn(a):
+                name, ctype, data = self._imap(a, lambda c: mb.raw_attachment(c, folder, uid, attachment_index))
+                if len(data) > self.cfg.download_max_mb * 1024 * 1024:
+                    raise mb.MailError(f"Anhang zu gross (max. {self.cfg.download_max_mb} MB).")
+                return self._offer_download(a, name, ctype, data, include_file)
+            res = await self._run("download_attachment", SCOPE_READ, {"folder": folder, "uid": uid}, fn,
+                                  untrusted=True)
+            return self._with_blob(res)
 
         # -------------------------------------------------- organisieren
         @mcp.tool(annotations=ORG, structured_output=False)
