@@ -80,6 +80,16 @@ Oeffnen live (Web direkt, OC via Tunnel, Moodle via API); weggefallene Seiten we
 `document_date` (PDF-Metadaten/Last-Modified) und `last_checked`. Nicht enthalten: Pruefungsamt-Portal (Bot-Schutz),
 MMRS (nur MWN). Tools: `lmu_suche`, `lmu_wissen_seite`, `lmu_wissen_quellen`.
 
+### Semantische Suche (hybrid)
+`lmu-embed.service` (`embedsvc.py`, 127.0.0.1:8096, User lmumail, nice 15, max 5 GB): Modell
+intfloat/multilingual-e5-small (ONNX/FastEmbed, lokal, Cache /var/lib/lmu-mail-mcp/models), Abschnitte a 1400 Zeichen
+(max. 80/Dokument, Altfragen 1/Frage) in Tabellen `emb_chunks`/`emb_state` der wissen.db, rechnet geaenderte Dokumente
+laufend nach, Vektoren float16 im RAM. `hybrid.py`: FTS5 (Snowball-Stammformen, Stoppwoerter, Studien-Synonyme,
+trennbare Verben) + Vektoren per Reciprocal Rank Fusion (ODER-Teiltreffer gewichtet 0.4, Vektoren 1.2); faellt der
+Dienst aus, bleibt FTS. Altfragen in `lmu_suche` nur bei Aehnlichkeit >= 0.87. Messung: `tests/eval_wissen.py
+[fts|hybrid]` (28 Fragen: Top-5 20 -> 28) und `tests/eval_wissen_gegenprobe.py` (12 neue Fragen: Top-5 9 -> 12).
+Extraktion: trafilatura (HTML), pypdfium2 (PDF, Fallback pypdf).
+
 ### Altfragen (eigener Export, scope `altfragen:<email>`)
 Import der Export-PDFs einer Person (Format "<Fach> – Altfragen (docsdocs)", Fragen "N. Text [Datum Semester]",
 Optionen "A) …", richtige mit ✔, "Kommentar: …"): `wissen.import_altfragen(WissenDB(), "<ordner>", "<email>")` als User

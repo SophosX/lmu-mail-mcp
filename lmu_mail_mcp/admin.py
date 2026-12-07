@@ -178,6 +178,11 @@ def cmd_health(store, cfg, args):
         "oeffentlich /healthz": _http_ok(cfg.public_url.rstrip("/") + "/healthz"),
         "oeffentlich TLS": _tls_ok(cfg.hostname, 443),
     }
+    try:
+        st = json.loads(urllib.request.urlopen("http://127.0.0.1:8096/status", timeout=10).read())
+        checks["Embedding-Dienst"] = (True, f"{st.get('chunks')} Abschnitte, offen {st.get('pending')}")
+    except Exception as e:  # noqa: BLE001
+        checks["Embedding-Dienst"] = (False, str(e)[:60])
     if cfg.enable_calendar:
         checks["VPN-Helfer (Socket)"] = _helper_ok()
         checks["LRZ eduVPN-Portal"] = _tls_ok("lmu.eduvpn.lrz.de", 443)

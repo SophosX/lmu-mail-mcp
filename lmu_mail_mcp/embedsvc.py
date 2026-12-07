@@ -101,10 +101,13 @@ class Index:
 
     # ---- Nachrechnen
     def cycle(self, max_docs: int = 60) -> int:
+        """Ein Block: normale Dokumente zu 60, kurze Altfragen zu 600; neue Vektoren werden angehaengt."""
         todo = self.db.execute(
             "SELECT d.id, d.scope, d.title, d.text, d.kind, d.hash FROM docs d LEFT JOIN emb_state s ON s.doc_id = d.id "
             "WHERE s.hash IS NULL OR s.hash != d.hash ORDER BY (d.scope LIKE 'altfragen:%'), d.id LIMIT ?",
-            (max_docs,)).fetchall()
+            (max_docs * 10,)).fetchall()
+        if todo and not todo[0][1].startswith("altfragen:"):
+            todo = [t for t in todo if not t[1].startswith("altfragen:")][:max_docs]
         pending = self.db.execute("SELECT COUNT(*) FROM docs d LEFT JOIN emb_state s ON s.doc_id = d.id "
                                   "WHERE s.hash IS NULL OR s.hash != d.hash").fetchone()[0]
         self.status["pending"] = pending
@@ -136,7 +139,17 @@ class Index:
             except Exception:
                 self.db.execute("ROLLBACK")
                 raise
-        self._load()
+            # Im Speicher: alte Abschnitte der Dokumente entfernen, neue anhaengen (statt alles neu zu laden)
+            changed = np.array(sorted({o[0] for o in owners}), dtype=np.int64)
+            keep = ~np.isin(self.doc_ids, changed)
+            new_ids = [r[0] for r in self.db.execute(
+                "SELECT id FROM emb_chunks WHERE doc_id IN (%s) ORDER BY doc_id, no" % ",".join("?" * len(changed)),
+                [int(x) for x in changed])]
+            order = sorted(range(len(owners)), key=lambda i: (owners[i][0], owners[i][2]))
+            self.ids = np.concatenate([self.ids[keep], np.array(new_ids, dtype=np.int64)])
+            self.doc_ids = np.concatenate([self.doc_ids[keep], np.array([owners[i][0] for i in order], dtype=np.int64)])
+            self.scopes = np.concatenate([self.scopes[keep], np.array([owners[i][1] for i in order], dtype=object)])
+            self.mat = np.vstack([self.mat[keep], vecs[order]]) if len(vecs) else self.mat[keep]
         return len(todo)
 
     def loop(self) -> None:

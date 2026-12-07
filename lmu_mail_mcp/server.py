@@ -1339,7 +1339,9 @@ class App:
                 scopes = self._wissen_scopes(ctx, notes)
                 af_scopes = [x for x in scopes if x.startswith("altfragen:")]
                 scopes = [x for x in scopes if not x.startswith("altfragen:")]
-                if af_scopes:
+                top = vector_search(query, af_scopes, 1) if af_scopes else None
+                # Altfragen nur zeigen, wenn sie wirklich passen (gemessen: unpassend <= 0.85, passend >= 0.88)
+                if af_scopes and top and top[0]["score"] >= 0.87:
                     out["altfragen"] = [self._altfrage(h, short=True) for h in
                                         self._altfragen_hybrid(query, af_scopes, None, 3)]
                     if out["altfragen"]:

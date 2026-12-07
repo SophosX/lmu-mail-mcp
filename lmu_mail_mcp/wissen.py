@@ -213,6 +213,7 @@ class WissenDB:
             for r in rows:
                 if r["url"] not in seen and len(out) < limit:
                     seen.add(r["url"])
+                    r["mode"] = mode if len(groups) > 1 else "and"
                     out.append(r)
             if len(out) >= min(limit, 3):
                 break
@@ -230,6 +231,7 @@ soll sollte ueber über um und uns unser unter viel viele vielen vom von vor war
 welches wenn wer werde werden wie wieder will wir wird wo wohin woher worden wurde wuerde würde zu zum zur zwischen wann
 bekomme bekommen kriege krieg finde finden gilt gelten mache machen wurden worauf womit wofuer wofür lmu muenchen münchen
 sehe sehen siehst nehme nehmen gebe geben brauche brauchen braucht steht stehen tun weiss weiß wissen erfahre erfahren
+statt fuers fürs nach naechste nächste naechsten nächsten insgesamt eigentlich ueberhaupt überhaupt denn eher
 the a an of to in for is are what how when where who can i do""".split())
 
 SYNONYMS = [
@@ -237,7 +239,13 @@ SYNONYMS = [
     (("m1", "physikum"), ["m1", "physikum", "\"ersten abschnitt\"", "\"erster abschnitt\""]),
     (("m2",), ["m2", "\"zweiten abschnitt\"", "\"zweiter abschnitt\""]),
     (("m3",), ["m3", "\"dritten abschnitt\"", "\"dritter abschnitt\""]),
-    (("examen", "staatsexamen"), ["examen", "staatsexamen", "\"aerztlichen pruefung\"", "\"ärztlichen prüfung\""]),
+    (("examen", "staatsexam"), ["examen", "staatsexam*", "\"aerztlichen pruefung\"", "\"ärztlichen prüfung\""]),
+    (("einseh", "einsicht", "akteneinsicht"), ["einsicht*", "akteneinsicht*", "einseh*"]),
+    (("examensbogen", "antwortbogen", "antwortbeleg", "pruefungsbogen", "prüfungsbogen"),
+     ["antwortbeleg*", "antwortbogen*", "examensbogen*", "pruefungsheft*", "prüfungsheft*"]),
+    (("rueckmeld", "rückmeld", "zurueckmeld", "zurückmeld"), ["rueckmeld*", "rückmeld*", "zurueckmeld*", "zurückmeld*"]),
+    (("urlaubssem", "beurlaub", "freisemester"), ["beurlaub*", "urlaubssemester*", "freisemester*"]),
+    (("scheine", "schein", "leistungsnachweis"), ["leistungsnachweis*", "schein*", "bescheinigung*"]),
     (("fehltag", "fehlzeit"), ["fehltag*", "fehlzeit*"]),
     (("anmeld", "melden"), ["anmeld*", "antrag*", "zulassung*", "meldefrist*"]),
     (("anerkann", "anerkenn", "anrechn"), ["anerkenn*", "anerkannt*", "anrechn*"]),
@@ -266,7 +274,11 @@ def _stem(w: str) -> str:
 
 def query_groups(text: str) -> list[list[str]]:
     """Natuerliche Frage -> Begriffsgruppen (je Gruppe ODER, Gruppen untereinander UND)."""
-    words = [w for w in re.findall(r"[\wäöüÄÖÜß\-]+", text.lower()) if len(w) > 1 and w not in STOPWORDS][:10]
+    low = text.lower()
+    if re.search(r"\bmeld\w*\b.*\bzur(ü|ue)ck\b", low):          # trennbares Verb: "melde ... zurueck"
+        low = re.sub(r"\bmeld\w*\b", "rückmeldung", low)
+        low = re.sub(r"\bzur(ü|ue)ck\b", " ", low)
+    words = [w for w in re.findall(r"[\wäöüÄÖÜß\-]+", low) if len(w) > 1 and w not in STOPWORDS][:10]
     groups, seen = [], set()
     for w in words:
         syn = next((alts for keys, alts in SYNONYMS if any(w.startswith(k) for k in keys)), None)

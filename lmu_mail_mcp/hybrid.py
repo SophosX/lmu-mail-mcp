@@ -30,7 +30,7 @@ def _excerpt(chunk: str, query: str, n: int = 260) -> str:
 
 
 def hybrid_search(db, query: str, scopes: list[str], *, limit: int = 8, source: str | None = None,
-                  w_fts: float = 1.0, w_vec: float = 1.0) -> list[dict]:
+                  w_fts: float = 1.0, w_vec: float = 1.2, w_fts_or: float = 0.4) -> list[dict]:
     fts = db.search(query, scopes, source=source, limit=20)
     vec = vector_search(query, scopes, 20)
     if not vec:
@@ -38,7 +38,8 @@ def hybrid_search(db, query: str, scopes: list[str], *, limit: int = 8, source: 
     score: dict[str, float] = {}
     rows: dict[str, dict] = {}
     for rank, h in enumerate(fts):
-        score[h["url"]] = score.get(h["url"], 0) + w_fts / (RRF_K + rank + 1)
+        w = w_fts if h.get("mode", "and") == "and" else w_fts_or   # Teiltreffer (ODER) zaehlen weniger
+        score[h["url"]] = score.get(h["url"], 0) + w / (RRF_K + rank + 1)
         rows[h["url"]] = h
     ids = [v["doc_id"] for v in vec]
     by_id = db.rows_by_id(ids)
