@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, student_id TEXT, up
 CREATE TABLE IF NOT EXISTS secrets (
     grant_id TEXT NOT NULL, name TEXT NOT NULL, blob BLOB NOT NULL, updated REAL NOT NULL,
     PRIMARY KEY (grant_id, name));
+CREATE TABLE IF NOT EXISTS tg_accounts (
+    email TEXT PRIMARY KEY, salt BLOB NOT NULL, enc_session BLOB, tg_user_id INTEGER, tg_name TEXT,
+    linked REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS tg_chats (
+    email TEXT NOT NULL, chat_id INTEGER NOT NULL, title TEXT, kind TEXT, peer_type TEXT, raw_id INTEGER,
+    access_hash INTEGER, added REAL, PRIMARY KEY (email, chat_id));
 """
 
 
@@ -176,6 +182,8 @@ class Store:
         with self._lock:
             self._db.execute("DELETE FROM sessions WHERE email=?", (email,))
             self._db.execute("DELETE FROM profiles WHERE email=?", (email,))
+            self._db.execute("DELETE FROM tg_accounts WHERE email=?", (email,))
+            self._db.execute("DELETE FROM tg_chats WHERE email=?", (email,))
             self._db.execute("DELETE FROM audit WHERE email=?", (email,))
             self._db.execute("DELETE FROM sends WHERE email=?", (email,))
             self._db.execute("DELETE FROM login_failures WHERE email=?", (email,))
@@ -247,6 +255,34 @@ class Store:
 
     def set_secret(self, grant_id: str, name: str, blob: bytes) -> None:
         self._x("INSERT OR REPLACE INTO secrets VALUES (?,?,?,?)", (grant_id, name, blob, time.time()))
+
+    # -- Telegram (Sitzung verschluesselt mit aus dem LMU-Passwort abgeleitetem Schluessel) --------
+    def tg_account(self, email: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM tg_accounts WHERE email=?", (email.lower(),))
+
+    def tg_init(self, email: str, salt: bytes) -> None:
+        self._x("INSERT OR IGNORE INTO tg_accounts (email, salt, updated) VALUES (?,?,?)", (email.lower(), salt, time.time()))
+
+    def tg_link(self, email: str, enc_session: bytes, tg_user_id: int, tg_name: str) -> None:
+        self._x("UPDATE tg_accounts SET enc_session=?, tg_user_id=?, tg_name=?, linked=?, updated=? WHERE email=?",
+                (enc_session, tg_user_id, tg_name, time.time(), time.time(), email.lower()))
+
+    def tg_unlink(self, email: str) -> None:
+        with self._lock:
+            self._db.execute("UPDATE tg_accounts SET enc_session=NULL, tg_user_id=NULL, tg_name=NULL, updated=? "
+                             "WHERE email=?", (time.time(), email.lower()))
+            self._db.execute("DELETE FROM tg_chats WHERE email=?", (email.lower(),))
+
+    def tg_chats(self, email: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM tg_chats WHERE email=? ORDER BY title", (email.lower(),))
+
+    def tg_set_chats(self, email: str, chats: list[dict]) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM tg_chats WHERE email=?", (email.lower(),))
+            for c in chats:
+                self._db.execute("INSERT INTO tg_chats VALUES (?,?,?,?,?,?,?,?)",
+                                 (email.lower(), c["chat_id"], c["title"], c["kind"], c["peer_type"], c["raw_id"],
+                                  c["access_hash"], time.time()))
 
     # -- Profil (Matrikelnummer fuer gefilterte Ergebnislisten) ---------------
     def get_student_id(self, email: str) -> str | None:

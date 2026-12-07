@@ -6,7 +6,7 @@ zusaetzlich ihren **Stundenplan aus dem OC** (Campusportal der Medizinischen Fak
 Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Streamable HTTP)
 
 ## Architektur
-- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 41 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
+- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 47 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
 - `oauth.py` – eigener OAuth-2.1-Autorisierungsserver (DCR, PKCE, Refresh-Rotation, Widerruf) + API-Schluessel
 - `web.py` – Anmeldeseite `/connect` (LMU-Login + Rechteauswahl), Portal `/konto`, `/datenschutz`, `/impressum`
 - `mailbox.py` – IMAP/SMTP (Studierende: studlmu.lrz.de / postout.lrz.de; Beschaeftigte: xmail.mwn.de, standardmaessig AUS)
@@ -58,6 +58,16 @@ Token verschluesselt in Tabelle `secrets` (name `moodle`), bei `invalidtoken` ei
 Datei im RAM (max. 300 MB gesamt), Link `/dl/<token_urlsafe(32)>` 30 min / 5 Abrufe, Abruf wird protokolliert
 (`download_fetched`). `include_file=true` bettet bis `download_inline_max_mb` als EmbeddedResource ein - nicht bei
 Dateien mit Matrikelnummern-Listen (nur Link + Warnung). Max. Dateigroesse `download_max_mb`.
+
+### Telegram (`telegram.py`, `tgweb.py`; eigenes Konto, nur lesend)
+API-Zugang der App einmalig in `/etc/lmu-mail-mcp/telegram.json` (`{"api_id": 123, "api_hash": "..."}`, root:lmumail
+640; von my.telegram.org). Verbinden: Tool `telegram_manage` oder Mein Konto -> persoenlicher Link `/tg/<token>`
+(30 min): QR-Login (Telethon `qr_login`, Seite laedt sich alle 4 s neu, kein JS wegen CSP) oder Telefon+Code, ggf. 2FA.
+Danach Gruppen/Kanaele anhaken (Tabelle `tg_chats` mit Peer-Daten); private Chats nie, Freigaben NUR per Webseite.
+StringSession verschluesselt mit scrypt(LMU-Passwort, Salz) in `tg_accounts` -> fuer alle Verbindungen der Person
+nutzbar, LMU-Passwortwechsel = neu verbinden. Client je Person 10 min im RAM (receive_updates=False,
+flood_sleep_threshold=20). Tools: `telegram_manage`, `telegram_list_chats`, `telegram_get_messages` (Paging),
+`telegram_search_messages`, `telegram_read_file`, `telegram_download_file`. Geraet heisst "LMU-Bruecke (Server)".
 
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.

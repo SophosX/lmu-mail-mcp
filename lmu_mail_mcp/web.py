@@ -58,9 +58,9 @@ a{color:var(--accent)}footer{margin-top:30px;font-size:.85rem;color:var(--muted)
 """
 
 
-def page(cfg: Config, title: str, body: str, status: int = 200, cookies: list[tuple[str, str, int]] | None = None
-         ) -> HTMLResponse:
-    doc = f"""<!doctype html><html lang="de"><head><meta charset="utf-8">
+def page(cfg: Config, title: str, body: str, status: int = 200, cookies: list[tuple[str, str, int]] | None = None,
+         head_extra: str = "") -> HTMLResponse:
+    doc = f"""<!doctype html><html lang="de"><head><meta charset="utf-8">{head_extra}
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
 <title>{e(title)} – {e(cfg.service_name)}</title><style>{CSS}</style></head><body><main>
 {body}
@@ -310,6 +310,12 @@ angezeigt. Zum Verschluesseln wird dein Passwort noch einmal benoetigt.</p>
 <option value="90" selected>90 Tage</option><option value="365">1 Jahr</option></select>
 <h2>Berechtigungen</h2>{scope_checkboxes({SCOPE_READ, 'mail:organize'})}
 <div class="row"><button class="primary">Schluessel erstellen</button></div></form></div>
+<div class="card"><h2>Telegram</h2><p class="muted">Eigenes Telegram verbinden und festlegen, welche Gruppen deine
+Assistenten lesen duerfen. Zum Verschluesseln wird dein LMU-Passwort noch einmal benoetigt.</p>
+<form method="post" action="/konto/telegram"><input type="hidden" name="csrf" value="{e(csrf)}">
+<label for="tgpw">LMU-Passwort</label><input id="tgpw" name="password" type="password" required
+ autocomplete="current-password"><div class="row"><button class="primary">Telegram verbinden / Gruppen verwalten</button></div>
+</form></div>
 <div class="card"><h2>Letzte Zugriffe</h2><p class="muted">Protokoll ohne E-Mail-Inhalte, {self.cfg.limits.audit_retention_days}
 Tage aufbewahrt.</p><table><tr><th>Zeit</th><th>Dienst</th><th>Aktion</th><th>Details</th><th></th></tr>{audit}</table></div>
 <div class="card"><h2>Alle Daten loeschen</h2><p>Widerruft alle Verbindungen und loescht alle zu dir gespeicherten Daten
@@ -425,6 +431,14 @@ Termine). Dazu meldet er sich mit deinen LMU-Zugangsdaten so an wie die offiziel
 App-Token, das wie dein Passwort verschluesselt gespeichert wird. Du siehst und widerrufst es in Med.Moodle unter
 Profil &rarr; Sicherheitsschluessel. Der Dienst nutzt nur Lesefunktionen; Teilnehmerlisten anderer Personen ruft er
 nicht ab.</p>
+<h2>Telegram</h2>
+<p>Wenn du es selbst einrichtest, meldet sich der Dienst mit deinem Telegram-Konto als weiteres Geraet an (QR-Code oder
+Telefonnummer + Code; sichtbar in Telegram unter <i>Geraete</i> als „LMU-Bruecke“ und dort jederzeit beendbar). Die
+Sitzung wird mit einem aus deinem LMU-Passwort abgeleiteten Schluessel (scrypt) verschluesselt gespeichert. Deine
+Assistenten koennen nur die Gruppen und Kanaele lesen, die du auf der Telegram-Seite freigibst (Verlauf, Suche,
+Dateien); private Chats werden nie angeboten, gesendet wird nichts. Nachrichten werden nicht gespeichert, sondern bei
+Bedarf direkt bei Telegram abgerufen. Bitte beachte: Was dein Assistent liest, enthaelt Nachrichten anderer
+Gruppenmitglieder und geht an den jeweiligen KI-Anbieter.</p>
 <h2>Datei-Downloads</h2>
 <p>Moechtest du eine Datei aus OC, Med.Moodle oder einen E-Mail-Anhang selbst haben, laedt der Dienst sie auf Anfrage deines Assistenten
 und erzeugt einen geheimen Download-Link. Die Datei liegt nur im Arbeitsspeicher, der Link gilt

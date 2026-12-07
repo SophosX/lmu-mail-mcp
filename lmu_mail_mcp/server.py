@@ -27,6 +27,8 @@ from . import mailbox as mb
 from . import mwn
 from . import moodle as mdl
 from .downloads import DownloadCache
+from . import telegram as tgm
+from .tgweb import TgWeb
 from . import oc as ocm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
@@ -65,6 +67,10 @@ MED.MOODLE (read-only): moodle_list_courses -> moodle_course_contents -> moodle_
 moodle_discussion_posts (announcements), moodle_assignments, moodle_grades, moodle_upcoming; moodle_call for other
 read-only web service functions.
 
+TELEGRAM (read-only, user's own account): telegram_list_chats, telegram_get_messages (whole history, paging),
+telegram_search_messages, telegram_read_file / telegram_download_file. Only groups the user allowed. If Telegram is not
+connected or a group is missing, call telegram_manage and give the user the link - you cannot allow groups yourself.
+
 FILES: to answer questions read files as text (oc_read_resource, moodle_read_file). Only when the user wants the file
 itself, use oc_download_resource / moodle_download_file: they return a short-lived download link for the user.
 """
@@ -85,6 +91,7 @@ FolderArg = Annotated[str, Field(description="Folder name as returned by list_fo
 UidArg = Annotated[int, Field(description="Message UID within the folder (from list_messages/search_messages)")]
 UidsArg = Annotated[list[int], Field(description="List of message UIDs within the folder", min_length=1,
                                      max_length=500)]
+TgChatArg = Annotated[int, Field(description="chat_id from telegram_list_chats")]
 IncludeArg = Annotated[bool, Field(description="Also embed the file itself in the result (max. a few MB). "
                                                "Default false: only a download link.")]
 MoodleCourseArg = Annotated[int, Field(ge=1, description="Moodle course_id from moodle_list_courses")]
@@ -108,12 +115,14 @@ class App:
         self.oc = ocm.OcService(self.store, self.access)
         self.moodle = mdl.MoodleService(self.store, cfg.moodle_url)
         self.downloads = DownloadCache(ttl=cfg.download_link_minutes * 60, max_hits=5)
+        self.tg = tgm.TelegramService(self.store, cfg.public_url)
+        self.tgweb = TgWeb(cfg, self.store, self.tg, self.web)
         self.mcp = MCPServer(
             name="lmu-mail",
             title="LMU Mail",
             description="Read, search, organize and send emails of an LMU Munich mailbox (campus.lmu.de) and read the "
                         "timetable, courses, files, own exam results and course booking in the medical faculty's campus "
-                        "portal (OC), and Med.Moodle content (read-only).",
+                        "portal (OC), Med.Moodle content and the user's own Telegram groups (read-only).",
             instructions=INSTRUCTIONS,
             website_url=cfg.public_url,
             version="1.0.0",
@@ -168,9 +177,7 @@ class App:
         except ValueError:
             raise ToolError(f"Ungueltiges Datum '{value}', erwartet YYYY-MM-DD.")
 
-    async def _mwn_call(self, action: str, scope: str, detail: dict, fn: Callable[[GrantCtx], Any],
-                        notice: str) -> Any:
-        """Aufruf im Uni-Netz (OC) im Namen der Verbindung: Rechte pruefen, Passwort entschluesseln, Audit."""
+    def _grant_ctx(self, scope: str):
         tok = get_access_token()
         if not isinstance(tok, LmuAccessToken):
             raise ToolError("Nicht authentifiziert.")
@@ -187,7 +194,50 @@ class App:
         self.store.touch_grant(g.id)
         ctx = GrantCtx(grant_id=g.id, email=g.email, label=g.label, data_key=data_key,
                        login=g.email if g.profile == "student" else g.smtp_user, password=password)
-        client_label = self._client_label(tok)
+        return g, ctx, self._client_label(tok)
+
+    async def _tg_call(self, action: str, detail: dict, fn) -> Any:
+        """Telegram-Aufruf im Namen der Person (async, im Event-Loop)."""
+        if not self.cfg.enable_telegram:
+            raise ToolError("Telegram ist auf diesem Server deaktiviert.")
+        if not self.tg.available():
+            raise ToolError("Telegram ist auf diesem Server noch nicht eingerichtet (API-Zugang fehlt).")
+        g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+        key = await anyio.to_thread.run_sync(lambda: self.tg.key_for(ctx.email, ctx.password, True))
+        try:
+            result = await fn(ctx, key)
+        except tgm.TgError as ex:
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action=action,
+                             detail={**detail, "error": str(ex)[:200]}, ok=False)
+            link = self.tg.create_link(ctx.email, key)
+            raise ToolError(f"{ex} Persoenlicher Link zum Verbinden/Freigeben (30 min gueltig): {link}")
+        except Exception as ex:  # noqa: BLE001
+            if type(ex).__name__ == "FloodWaitError":
+                raise ToolError(f"Telegram bittet um Geduld: bitte in {getattr(ex, 'seconds', 60)} s erneut versuchen.")
+            if isinstance(ex, ToolError):
+                raise
+            log.exception("tool %s failed", action)
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action=action, detail=detail, ok=False)
+            raise ToolError("Interner Fehler beim Telegram-Zugriff.")
+        self.store.audit(email=g.email, grant_id=g.id, client=client_label, action=action, detail=detail)
+        return {"_security_notice": tgm.UNTRUSTED_NOTICE, **result}
+
+    @staticmethod
+    def _parse_when(value: str | None) -> dt.datetime | None:
+        if not value:
+            return None
+        v = value.strip().replace("T", " ")
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                return dt.datetime.strptime(v[:16] if " " in v else v[:10], fmt).replace(tzinfo=kal.TZ)
+            except ValueError:
+                continue
+        raise ToolError(f"Ungueltiges Datum '{value}', erwartet YYYY-MM-DD oder YYYY-MM-DD HH:MM.")
+
+    async def _mwn_call(self, action: str, scope: str, detail: dict, fn: Callable[[GrantCtx], Any],
+                        notice: str) -> Any:
+        """Aufruf im Uni-Netz (OC) im Namen der Verbindung: Rechte pruefen, Passwort entschluesseln, Audit."""
+        g, ctx, client_label = self._grant_ctx(scope)
         try:
             result = await anyio.to_thread.run_sync(lambda: fn(ctx))
         except mwn.MwnError as ex:
@@ -955,6 +1005,101 @@ class App:
                                        fn, mdl.UNTRUSTED_NOTICE)
             return self._with_blob(res)
 
+        # -------------------------------------------------- Telegram (eigenes Konto, nur lesend, freigegebene Gruppen)
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def telegram_manage() -> Any:
+            """Personal link (valid 30 min) where the user connects their own Telegram account (scan a QR code) and
+            chooses which groups/channels may be read. Give this link to the user when Telegram is not connected yet
+            or when they want to add/remove groups. You cannot change the allowed groups yourself."""
+            async def fn(ctx, key):
+                acc = self.tg.account(ctx.email, key)
+                return {"manage_url": self.tg.create_link(ctx.email, key), "valid_minutes": 30,
+                        "linked": bool(acc), "telegram_account": acc["name"] if acc else None,
+                        "allowed_chats": len(self.store.tg_chats(ctx.email)),
+                        "instructions": "Link oeffnen; falls nicht verbunden: QR-Code in Telegram unter Einstellungen > "
+                                        "Geraete > Geraet verbinden scannen; dann Gruppen anhaken und speichern."}
+            return await self._tg_call("telegram_manage", {}, fn)
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def telegram_list_chats() -> Any:
+            """List the Telegram groups/channels the user allowed for reading (chat_id, title)."""
+            return await self._tg_call("telegram_list_chats", {}, lambda ctx, key: self.tg.list_chats(ctx.email, key))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def telegram_get_messages(
+            chat_id: TgChatArg,
+            since: Annotated[str | None, Field(description="From this time on, oldest first (YYYY-MM-DD [HH:MM])")] = None,
+            until: Annotated[str | None, Field(description="Before this time (YYYY-MM-DD [HH:MM])")] = None,
+            limit: Annotated[int, Field(ge=1, le=500)] = 100,
+            before_message_id: Annotated[int | None, Field(description="Page back: messages older than this id")] = None,
+        ) -> Any:
+            """Read the history of an allowed Telegram group/channel. Default: newest messages first. Use since/until
+            for a time range (since = oldest first) or before_message_id to page further back through the whole
+            history."""
+            a, b = self._parse_when(since), self._parse_when(until)
+            return await self._tg_call("telegram_get_messages", {"chat_id": chat_id, "limit": limit},
+                                       lambda ctx, key: self.tg.messages(ctx.email, key, chat_id, a, b, limit,
+                                                                         before_message_id))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def telegram_search_messages(
+            query: Annotated[str, Field(min_length=1, max_length=200, description="Search text (Telegram search)")],
+            chat_id: Annotated[int | None, Field(description="Only this chat; default: all allowed chats")] = None,
+            limit: Annotated[int, Field(ge=1, le=200)] = 50,
+        ) -> Any:
+            """Search the complete history of the allowed Telegram groups/channels (server-side Telegram search)."""
+            return await self._tg_call("telegram_search_messages", {"chat_id": chat_id, "query_len": len(query)},
+                                       lambda ctx, key: self.tg.search(ctx.email, key, query, chat_id, limit))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def telegram_read_file(
+            chat_id: TgChatArg,
+            message_id: Annotated[int, Field(ge=1)],
+            search: Annotated[str | None, Field(description="Only return lines containing all these words")] = None,
+            student_id: StudentIdArg = None,
+            max_chars: Annotated[int, Field(ge=500, le=200000)] = 40000,
+        ) -> Any:
+            """Read a file (PDF, Word, PowerPoint, text) posted in an allowed Telegram chat as text. Lists with other
+            students' ID numbers are filtered to the user's own row."""
+            async def fn(ctx, key):
+                name, ctype, data = await self.tg.file(ctx.email, key, chat_id, message_id,
+                                                       self.cfg.download_max_mb * 1024 * 1024)
+                sid = self._student_id(ctx, student_id)
+
+                def work():
+                    text, info = ocm.extract_document(name, ctype, data)
+                    if text is None:
+                        return info
+                    text, finfo = ocm.filter_student_rows(text, sid)
+                    if finfo["student_list"]:
+                        info.update({k: v for k, v in finfo.items() if k != "student_list"})
+                    if search:
+                        words = search.lower().split()
+                        info["matching_lines"] = [ln for ln in text.splitlines()
+                                                  if all(w in ln.lower() for w in words)][:200]
+                        return info
+                    info["text"] = text[:max_chars]
+                    info["text_truncated"] = len(text) > max_chars
+                    return info
+                return await anyio.to_thread.run_sync(work)
+            return await self._tg_call("telegram_read_file", {"chat_id": chat_id, "message_id": message_id}, fn)
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def telegram_download_file(
+            chat_id: TgChatArg,
+            message_id: Annotated[int, Field(ge=1)],
+            include_file: IncludeArg = False,
+        ) -> Any:
+            """Download a file from an allowed Telegram chat ONLY when the user wants the file itself (to read it use
+            telegram_read_file). Returns a secret download link valid for 30 minutes (max. 5 downloads)."""
+            async def fn(ctx, key):
+                name, ctype, data = await self.tg.file(ctx.email, key, chat_id, message_id,
+                                                       self.cfg.download_max_mb * 1024 * 1024)
+                return await anyio.to_thread.run_sync(lambda: self._offer_download(ctx, name, ctype, data,
+                                                                                   include_file))
+            res = await self._tg_call("telegram_download_file", {"chat_id": chat_id, "message_id": message_id}, fn)
+            return self._with_blob(res)
+
         @mcp.tool(annotations=SEND, structured_output=False)
         async def oc_book_course(
             course_id: CourseArg,
@@ -993,6 +1138,11 @@ class App:
         r("/datenschutz", methods=["GET"], include_in_schema=False)(w.datenschutz)
         r("/impressum", methods=["GET"], include_in_schema=False)(w.impressum)
         r("/dl/{token}", methods=["GET"], include_in_schema=False)(self.download_route)
+        t = self.tgweb
+        r("/tg/{token}", methods=["GET"], include_in_schema=False)(t.show)
+        for name in ("restart", "phone", "code", "password", "chats", "unlink"):
+            r(f"/tg/{{token}}/{name}", methods=["POST"], include_in_schema=False)(getattr(t, name))
+        r("/konto/telegram", methods=["POST"], include_in_schema=False)(t.from_konto)
 
     def http_app(self):
         return self.mcp.streamable_http_app(
