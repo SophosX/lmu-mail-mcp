@@ -36,7 +36,7 @@ UA = "LMU-Bruecke-Wissen/1.0 (+https://lmu-mail.alexanderfesl.com; Wissenssuche 
 MAX_TEXT = 300_000
 MAX_DOC_BYTES = 25 * 1024 * 1024
 PDF_HOSTS = ("cms-cdn.lmu.de",)
-PDF_PATH_OK = ("/media/07-medizin/", "/media/contenthub/amtliche-veroeffentlichungen/", "/media/contenthub/")
+PDF_PATH_OK = ("/media/",)   # alle LMU-CDN-PDFs, die von erlaubten Seiten verlinkt sind (z. B. MeCuM+-Downloads)
 SKIP_EXT = (".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".mp4", ".mp3", ".zip", ".css", ".js",
             ".ics", ".xml", ".rss", ".woff", ".woff2", ".ttf", ".xlsx", ".xls")
 
