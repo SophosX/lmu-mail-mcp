@@ -1,0 +1,10 @@
+[Unit]
+Description=Wissensbasis Medizinstudium taeglich aktualisieren
+
+[Timer]
+OnCalendar=*-*-* 04:30
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -117,6 +117,7 @@ class Config:
     # Med.Moodle (nur lesend, Anmeldung wie die Moodle-App, kein VPN)
     enable_moodle: bool = True
     moodle_url: str = "https://www.med.moodle.elearning.lmu.de"
+    wissen_db_path: str = "/var/lib/lmu-mail-mcp/wissen.db"
     # Telegram (eigenes Konto, nur lesend; API-Zugang in /etc/lmu-mail-mcp/telegram.json)
     enable_telegram: bool = True
     # Datei-Downloads (OC/Moodle): Link im Arbeitsspeicher, kurz gueltig

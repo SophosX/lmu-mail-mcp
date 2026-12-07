@@ -255,6 +255,7 @@ class CalendarService:
             raise
         events = parse_ical(text)
         self.store.save_calendar(gid, status="ok", detail=None, last_fetch=time.time(), events=len(events))
+        self.store.set_flag(ctx.email, "oc_ok")
         return events
 
 

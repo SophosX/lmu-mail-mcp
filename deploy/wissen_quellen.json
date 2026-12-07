@@ -1,0 +1,105 @@
+[
+  {
+    "id": "fakultaet",
+    "name": "Medizinische Fakultaet LMU (Studium, PJ, FAQ, Austausch, Promotion)",
+    "seeds": ["https://www.med.lmu.de/de/studium/", "https://www.med.lmu.de/de/studium/humanmedizin/",
+              "https://www.med.lmu.de/de/studium/faqs/", "https://www.med.lmu.de/de/promotion/"],
+    "allow": ["https://www.med.lmu.de/de/studium/", "https://www.med.lmu.de/de/promotion/"],
+    "max_pages": 700
+  },
+  {
+    "id": "mecum",
+    "name": "MeCuM+ (PJ-Koordination, Mentoring, Fachschaft, Projekte, Schwarzes Brett)",
+    "seeds": ["https://www.lmu.de/med-mecumplus/de/", "https://www.lmu.de/med-mecumplus/de/projekte/",
+              "https://www.lmu.de/med-mecumplus/de/teams/zentrale-pj-koordination/",
+              "https://www.lmu.de/med-mecumplus/de/teams/mecum-mentor/",
+              "https://www.lmu.de/med-mecumplus/de/teams/fachschaft-humanmedizin/projekte-und-aktivitaeten/"],
+    "allow": ["https://www.lmu.de/med-mecumplus/de/"],
+    "max_pages": 700
+  },
+  {
+    "id": "lmu-studium",
+    "name": "LMU zentral (Pruefungsamt Medizin, Studienfaecher Medizin, Fristen, Rueckmeldung, Beratung, Ausland)",
+    "seeds": ["https://www.lmu.de/de/studium/wichtige-kontakte/pruefungsaemter/pruefungsamt-medizin/",
+              "https://www.lmu.de/de/studium/studienangebot/alle-studienfaecher-und-studiengaenge/medizin-1.-studienabschnitt-staatsexamen-hauptfach-5392.html",
+              "https://www.lmu.de/de/studium/studienangebot/alle-studienfaecher-und-studiengaenge/medizin-2.-studienabschnitt-staatsexamen-hauptfach-5393.html",
+              "https://www.lmu.de/de/studium/studienangebot/alle-studienfaecher-und-studiengaenge/medizin-promotion-4990.html",
+              "https://www.lmu.de/de/workspace-fuer-studierende/1x1-des-studiums/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/meldungen-und-termine/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/support-angebote/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/studieren-und-leben/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/auslandserfahrung-sammeln/",
+              "https://www.lmu.de/de/studium/beratung-und-orientierung/"],
+    "allow": ["https://www.lmu.de/de/studium/wichtige-kontakte/pruefungsaemter/pruefungsamt-medizin/",
+              "https://www.lmu.de/de/studium/studienangebot/alle-studienfaecher-und-studiengaenge/medizin-",
+              "https://www.lmu.de/de/workspace-fuer-studierende/1x1-des-studiums/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/meldungen-und-termine/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/support-angebote/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/studieren-und-leben/",
+              "https://www.lmu.de/de/workspace-fuer-studierende/auslandserfahrung-sammeln/",
+              "https://www.lmu.de/de/studium/beratung-und-orientierung/"],
+    "max_pages": 900
+  },
+  {
+    "id": "fachschaft",
+    "name": "Fachschaft Medizin LMU",
+    "seeds": ["https://www.fachschaft-medizin.de/", "https://www.fachschaft-medizin.de/studium/"],
+    "allow": ["https://www.fachschaft-medizin.de/"],
+    "deny": ["wp-login", "wp-admin", "/feed", "/wp-json", "?replytocom"],
+    "max_pages": 400
+  },
+  {
+    "id": "impp",
+    "name": "IMPP (Staatsexamen M1/M2/M3: Termine, Ablauf, FAQ, Blueprint)",
+    "seeds": ["https://www.impp.de/pruefungen/medizin/", "https://www.impp.de/pruefungen/allgemein/",
+              "https://www.impp.de/faq/", "https://www.impp.de/blueprint-m2-examen/"],
+    "allow": ["https://www.impp.de/pruefungen/medizin", "https://www.impp.de/pruefungen/allgemein",
+              "https://www.impp.de/pr%C3%BCfungen/allgemein", "https://www.impp.de/faq",
+              "https://www.impp.de/blueprint-m2-examen", "https://www.impp.de/files/"],
+    "max_pages": 300
+  },
+  {
+    "id": "lpa",
+    "name": "Landespruefungsamt Bayern / Regierung von Oberbayern (Approbation, Anrechnung, FAQ)",
+    "seeds": ["https://www.regierung.oberbayern.bayern.de/ueber_uns/zentralezustaendigkeiten/landespruefungsamt/index.html",
+              "https://www.regierung.oberbayern.bayern.de/ueber_uns/zentralezustaendigkeiten/landespruefungsamt/faq/faq-humanmedizin/index.html",
+              "https://www.regierung.oberbayern.bayern.de/aufgaben/37198/244210/leistung/leistung_12109/index.html",
+              "https://www.regierung.oberbayern.bayern.de/aufgaben/37198/244210/227491/leistung/leistung_60215/index.html"],
+    "allow": ["https://www.regierung.oberbayern.bayern.de/ueber_uns/zentralezustaendigkeiten/landespruefungsamt/",
+              "https://www.regierung.oberbayern.bayern.de/aufgaben/37198/244210/",
+              "https://www.regierung.oberbayern.bayern.de/mam/dokumente/bereich5/sg55-3/"],
+    "max_pages": 200
+  },
+  {
+    "id": "aeappro",
+    "name": "Approbationsordnung fuer Aerzte (AEApprO, gesetze-im-internet.de)",
+    "seeds": ["https://www.gesetze-im-internet.de/_appro_2002/BJNR240500002.html"],
+    "allow": [],
+    "max_pages": 1
+  },
+  {
+    "id": "pjportal",
+    "name": "PJ-Portal (Buchung des Praktischen Jahres)",
+    "seeds": ["https://www.pj-portal.de/"],
+    "allow": ["https://www.pj-portal.de/index_default.php", "https://www.pj-portal.de/files/"],
+    "keep_query": true,
+    "max_pages": 80
+  },
+  {
+    "id": "studierendenwerk",
+    "name": "Studierendenwerk Muenchen Oberbayern (BAfoeG, Wohnen, Beratung, Kita, Behinderung)",
+    "seeds": ["https://www.studierendenwerk-muenchen-oberbayern.de/bafoeg/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/wohnheime/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/beratung/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/studieren-mit-behinderung/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/kitas/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/semesterticket-1/"],
+    "allow": ["https://www.studierendenwerk-muenchen-oberbayern.de/bafoeg/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/wohnheime/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/beratung/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/studieren-mit-behinderung/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/kitas/",
+              "https://www.studierendenwerk-muenchen-oberbayern.de/semesterticket"],
+    "max_pages": 500
+  }
+]

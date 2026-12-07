@@ -29,6 +29,7 @@ from . import moodle as mdl
 from .downloads import DownloadCache
 from . import telegram as tgm
 from .tgweb import TgWeb
+from . import wissen as wis
 from . import oc as ocm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
@@ -66,6 +67,11 @@ returned.
 MED.MOODLE (read-only): moodle_list_courses -> moodle_course_contents -> moodle_read_file; moodle_forum_discussions /
 moodle_discussion_posts (announcements), moodle_assignments, moodle_grades, moodle_upcoming; moodle_call for other
 read-only web service functions.
+
+KNOWLEDGE: for any question about studying medicine at LMU (regulations, exams, PJ, Famulatur, deadlines, forms,
+contacts, course material) call lmu_suche first - it searches official websites, OC info pages, the user's Moodle
+courses and Telegram groups at once; open hits with lmu_wissen_seite (always fetched live from the source). Always
+state source and date; prefer recent documents and point out when a document looks outdated.
 
 TELEGRAM (read-only, user's own account): telegram_list_chats, telegram_get_messages (whole history, paging),
 telegram_search_messages, telegram_read_file / telegram_download_file. Only groups the user allowed. If Telegram is not
@@ -117,6 +123,10 @@ class App:
         self.downloads = DownloadCache(ttl=cfg.download_link_minutes * 60, max_hits=5)
         self.tg = tgm.TelegramService(self.store, cfg.public_url)
         self.tgweb = TgWeb(cfg, self.store, self.tg, self.web)
+        self.wissen = wis.WissenDB(cfg.wissen_db_path)
+        self._jobs: set[str] = set()
+        self._jobs_lock = threading.Lock()
+        self._moodle_courses: dict[str, tuple[float, list]] = {}
         self.mcp = MCPServer(
             name="lmu-mail",
             title="LMU Mail",
@@ -340,6 +350,164 @@ class App:
             "Content-Disposition": f"attachment; filename=\"{safe.encode('ascii', 'replace').decode()}\"; "
                                    f"filename*=UTF-8''{quote(safe)}",
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
+
+    # ------------------------------------------------------------------ Wissensbasis
+    def _kick(self, key: str, fn: Callable[[], Any]) -> bool:
+        """Hintergrund-Job starten, falls nicht schon laufend (Zugangsdaten bleiben nur fuer seine Dauer im RAM)."""
+        with self._jobs_lock:
+            if key in self._jobs:
+                return False
+            self._jobs.add(key)
+
+        def run():
+            try:
+                fn()
+            except Exception:
+                log.exception("Hintergrund-Job %s fehlgeschlagen", key)
+            finally:
+                with self._jobs_lock:
+                    self._jobs.discard(key)
+        threading.Thread(target=run, daemon=True, name=f"job-{key}").start()
+        return True
+
+    def _user_courses(self, ctx: GrantCtx) -> list[dict]:
+        c = self._moodle_courses.get(ctx.email)
+        if c and time.time() - c[0] < 1800:
+            return c[1]
+        courses = self.moodle.courses(ctx, None)["courses"]
+        self._moodle_courses[ctx.email] = (time.time(), courses)
+        return courses
+
+    def _wissen_scopes(self, ctx: GrantCtx, notes: list[str], kick: bool = True) -> list[str]:
+        scopes = ["public"]
+        cfg = self.cfg
+        # OC-intern: nur mit bestaetigtem OC-Zugang; Index woechentlich mit dem Zugang einer berechtigten Person
+        if self.store.get_flag(ctx.email, "oc_ok"):
+            scopes.append("oc")
+            run = self.wissen.runs().get("oc-intern")
+            if kick and cfg.enable_oc and (not run or not run.get("finished") or time.time() - run["finished"] > 86400):
+                if self._kick("oc-index", lambda: wis.index_oc(self.wissen, self.oc, ctx)):
+                    notes.append("OC-Infoseiten werden gerade (neu) indexiert - Treffer daraus vervollstaendigen "
+                                 "sich in einigen Minuten.")
+        elif kick and cfg.enable_oc and ctx.email.endswith("@campus.lmu.de") and \
+                not self.store.get_flag(ctx.email, "oc_checked"):
+            self.store.set_flag(ctx.email, "oc_checked")
+            self._kick(f"oc-check:{ctx.email}", lambda: self.oc.page(ctx, "/de/node/183669", 1000))
+            notes.append("OC-Zugang wird geprueft; interne OC-Infos sind beim naechsten Mal mit durchsuchbar.")
+        # Moodle: nur Kurse, in denen die Person eingeschrieben ist
+        if cfg.enable_moodle:
+            try:
+                courses = self._user_courses(ctx)
+                scopes += [f"moodle:{c['course_id']}" for c in courses]
+                stale = [c for c in courses if wis.course_stale(self.wissen, c["course_id"], 6 * 3600)]
+                if kick and stale:
+                    stale.sort(key=lambda c: c.get("last_access") or "", reverse=True)
+
+                    def job(stale=stale):
+                        for c in stale:
+                            if not wis.course_stale(self.wissen, c["course_id"], 6 * 3600):
+                                continue
+                            key = f"moodle-course:{c['course_id']}"
+                            with self._jobs_lock:
+                                if key in self._jobs:
+                                    continue
+                                self._jobs.add(key)
+                            try:
+                                wis.index_moodle_course(self.wissen, self.moodle, ctx, c)
+                            except Exception:
+                                log.exception("Moodle-Index Kurs %s", c["course_id"])
+                            finally:
+                                with self._jobs_lock:
+                                    self._jobs.discard(key)
+                    if self._kick(f"moodle-index:{ctx.email}", job):
+                        notes.append(f"{len(stale)} Moodle-Kurs(e) werden gerade indexiert (neueste zuerst) - "
+                                     "Treffer daraus vervollstaendigen sich nach und nach.")
+            except Exception as ex:  # noqa: BLE001
+                notes.append(f"Moodle derzeit nicht durchsuchbar ({str(ex)[:80]}).")
+        return scopes
+
+    @staticmethod
+    def _hit(h: dict) -> dict:
+        label = {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(h["scope"], "Moodle")
+        return {"source": label, "collection": h["source"], "title": h["title"], "url": h["url"],
+                "snippet": h["snip"], "type": h["kind"], "document_date": h.get("modified") or None,
+                "last_checked": dt.datetime.fromtimestamp(h["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")
+                if h["fetched"] else None,
+                "open_with": {"tool": "lmu_wissen_seite", "args": {"url": h["url"]}}}
+
+    def _verify_hits(self, hits: list[dict], query: str, max_check: int = 5) -> list[dict]:
+        """Oeffentliche Top-Treffer jetzt bei der Quelle pruefen (parallel, ~8 s max)."""
+        from concurrent.futures import ThreadPoolExecutor
+        pub = [h for h in hits if h["source"].startswith("Web")][:max_check]
+        if not pub:
+            return hits
+        with ThreadPoolExecutor(max_workers=len(pub)) as ex:
+            res = dict(zip([h["url"] for h in pub], ex.map(lambda h: wis.live_refresh_public(self.wissen, h["url"]), pub)))
+        now = dt.datetime.now(kal.TZ).strftime("%Y-%m-%d %H:%M")
+        out = []
+        words = [w for w in query.lower().split() if len(w) > 2]
+        for h in hits:
+            r = res.get(h["url"])
+            if r is None:
+                out.append(h)
+                continue
+            if r["status"] == "gone":
+                continue  # existiert nicht mehr -> nicht ausgeben
+            h["live_check"] = {"updated": "geaendert - Ausschnitt neu", "unchanged": "unveraendert",
+                               "unreachable": "Quelle gerade nicht erreichbar - Stand siehe last_checked"}[r["status"]]
+            if r["status"] in ("updated", "unchanged"):
+                h["last_checked"] = now
+            row = r["row"]
+            if r["status"] == "updated" and row:
+                text = row["text"] or ""
+                pos = min([i for i in (text.lower().find(w) for w in words) if i >= 0] or [0])
+                h["snippet"] = ("… " if pos > 120 else "") + text[max(0, pos - 120): pos + 240].replace("\n", " ") + " …"
+                h["title"] = row["title"]
+            if row and row["modified"]:
+                h["document_date"] = row["modified"]
+            out.append(h)
+        return out
+
+    def _live_doc(self, ctx: GrantCtx, row) -> tuple[Any, str]:
+        """Dokument jetzt bei der Quelle neu holen (public/OC/Moodle). -> (aktueller Datensatz, Status)"""
+        url, scope = row["url"], row["scope"]
+        if scope == "public":
+            r = wis.live_refresh_public(self.wissen, url)
+            return r["row"], r["status"]
+        if scope == "oc":
+            from .kalender import OC_BASE
+            path = url[len(OC_BASE):]
+
+            def fn(c):
+                if path.lower().endswith(".pdf"):
+                    ctype, name, data = c.download(path, wis.MAX_DOC_BYTES)
+                    text, _ = ocm.extract_document(name or path, ctype, data)
+                    return row["title"], text or "", "pdf"
+                r = c.get(path)
+                if r.status in (403, 404):
+                    return None, None, None
+                title, text, _ = wis.extract_html(url, r.text)
+                return title.replace(" | LMU", ""), text, "page"
+            title, text, kind = self.oc._run(ctx, fn)
+            if title is None:
+                with self.wissen._lock:
+                    self.wissen.db.execute("DELETE FROM docs WHERE url=?", (url,))
+                return None, "gone"
+            ch = self.wissen.upsert(url=url, scope="oc", source="oc-intern", title=title, text=text, kind=kind)
+            return self.wissen.get(url), "updated" if ch else "unchanged"
+        if scope.startswith("moodle:"):
+            cid = int(scope.split(":", 1)[1])
+            if "pluginfile.php" in url:
+                name, ctype, data = self.moodle.download_raw(ctx, url, wis.MAX_DOC_BYTES)
+                text, _ = ocm.extract_document(name, ctype, data)
+                ch = self.wissen.upsert(url=url, scope=scope, source=scope, title=row["title"], text=text or "",
+                                        kind="pdf", lastmod=row["lastmod"] or "")
+                return self.wissen.get(url), "updated" if ch else "unchanged"
+            course = next((c for c in self._user_courses(ctx) if c["course_id"] == cid), {"course_id": cid, "name": ""})
+            wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False)
+            new = self.wissen.get(url)
+            return new, ("unchanged" if new and new["hash"] == row["hash"] else ("updated" if new else "gone"))
+        return row, "unreachable"
 
     def _moodle_enabled(self) -> None:
         if not self.cfg.enable_moodle:
@@ -1100,6 +1268,152 @@ class App:
                                                                                    include_file))
             res = await self._tg_call("telegram_download_file", {"chat_id": chat_id, "message_id": message_id}, fn)
             return self._with_blob(res)
+
+        # -------------------------------------------------- Gebuendelte Wissenssuche
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def lmu_suche(
+            query: Annotated[str, Field(min_length=2, max_length=200, description="Question keywords, e.g. "
+                                        "'Famulatur Anerkennung Ausland' or 'Pharmakologie Wiederholungsklausur'")],
+            sources: Annotated[list[str] | None, Field(description="Which sources: 'wissen' (LMU/faculty websites, "
+                                                       "OC info pages, the user's Moodle courses), 'telegram' (allowed "
+                                                       "groups), 'mail' (inbox). Default: wissen + telegram")] = None,
+            limit: Annotated[int, Field(ge=1, le=25)] = 8,
+        ) -> Any:
+            """ONE search across everything relevant for medical students at LMU: official faculty/LMU/IMPP/
+            Landespruefungsamt/Fachschaft/Studierendenwerk pages and PDFs (study regulations, PJ, Famulatur,
+            deadlines, forms), login-protected OC info pages and the user's own Moodle courses, plus their
+            allowed Telegram groups (and optionally mail). Use this FIRST for questions about studying medicine at
+            LMU. Open hits with lmu_wissen_seite(url) or the given tool."""
+            srcs = set(sources or ["wissen", "telegram"])
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+            notes: list[str] = []
+            out: dict = {"query": query}
+
+            def wissen_part():
+                scopes = self._wissen_scopes(ctx, notes)
+                raw, seen = [], set()
+                for h in self.wissen.search(query, scopes, limit=limit * 2):
+                    key = (h["title"], (h["snip"] or "")[:120])   # gleiche Seite unter zwei Adressen (…/ und …/index.html)
+                    if key not in seen:
+                        seen.add(key)
+                        raw.append(h)
+                hits = [self._hit(h) for h in raw[:limit]]
+                return self._verify_hits(hits, query)
+            if "wissen" in srcs:
+                try:
+                    out["wissen"] = await anyio.to_thread.run_sync(wissen_part)
+                except Exception as ex:  # noqa: BLE001
+                    log.exception("lmu_suche wissen")
+                    notes.append(f"Wissensbasis-Fehler: {type(ex).__name__}")
+            if "telegram" in srcs and self.cfg.enable_telegram and self.tg.available():
+                try:
+                    key = await anyio.to_thread.run_sync(lambda: self.tg.key_for(ctx.email, ctx.password, False))
+                    if key and self.tg.account(ctx.email, key) and self.store.tg_chats(ctx.email):
+                        res = await self.tg.search(ctx.email, key, query, None, min(limit, 10))
+                        out["telegram"] = [{"source": "Telegram", "chat": m["chat"], "chat_id": m["chat_id"],
+                                            "message_id": m["message_id"], "date": m["date"], "from": m.get("from"),
+                                            "text": (m.get("text") or "")[:500], "media": m.get("media"),
+                                            "open_with": {"tool": "telegram_get_messages",
+                                                          "args": {"chat_id": m["chat_id"],
+                                                                   "before_message_id": m["message_id"] + 6,
+                                                                   "limit": 12}}}
+                                           for m in res["messages"]]
+                    else:
+                        notes.append("Telegram nicht verbunden oder keine Gruppen freigegeben (telegram_manage).")
+                except Exception as ex:  # noqa: BLE001
+                    notes.append(f"Telegram-Suche fehlgeschlagen ({str(ex)[:80]}).")
+            if "mail" in srcs:
+                try:
+                    _tok, acct = self._account(SCOPE_READ)
+                    res = await anyio.to_thread.run_sync(lambda: self._imap(acct, lambda c: mb.search_messages(
+                        c, folder="INBOX", all_folders=True, text=query, from_addr=None, to_addr=None, subject=None,
+                        body=None, since=None, before=None, unread=None, flagged=None, limit=min(limit, 10))))
+                    out["mail"] = res.get("messages", res) if isinstance(res, dict) else res
+                except Exception as ex:  # noqa: BLE001
+                    notes.append(f"Mail-Suche fehlgeschlagen ({str(ex)[:80]}).")
+            if notes:
+                out["notes"] = notes
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="lmu_suche",
+                             detail={"sources": sorted(srcs), "query_len": len(query)})
+            return {"_security_notice": ocm.UNTRUSTED_NOTICE, **out}
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def lmu_wissen_seite(
+            url: Annotated[str, Field(description="URL of a hit from lmu_suche")],
+            search: Annotated[str | None, Field(description="Only return lines containing all these words")] = None,
+            max_chars: Annotated[int, Field(ge=500, le=200000)] = 30000,
+        ) -> Any:
+            """Full text of a page/PDF from the LMU knowledge base (as indexed, with date). Only sources the user
+            may access (public, OC info if they have OC access, their own Moodle courses)."""
+            async def fn_wrap():
+                g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+
+                def work():
+                    row = self.wissen.get(url)
+                    if not row:
+                        return None
+                    if row["scope"] != "public":
+                        allowed = self._wissen_scopes(ctx, [], kick=False)
+                        if row["scope"] not in allowed:
+                            raise ToolError("Kein Zugriff auf diese Quelle (nicht eingeschrieben bzw. kein OC-Zugang).")
+                    try:
+                        fresh, status = self._live_doc(ctx, row)
+                    except Exception as ex:  # noqa: BLE001
+                        log.warning("Live-Abruf %s: %s", url[:80], type(ex).__name__)
+                        fresh, status = row, "unreachable"
+                    if status == "gone":
+                        raise ToolError("Diese Seite/Datei gibt es bei der Quelle nicht mehr (aus dem Index entfernt).")
+                    row = fresh or row
+                    text = row["text"] or ""
+                    res = {"url": row["url"], "title": row["title"], "collection": row["source"], "type": row["kind"],
+                           "document_date": row["modified"] or None,
+                           "live_check": {"updated": "jetzt live geholt - Inhalt war geaendert",
+                                          "unchanged": "jetzt live geprueft - unveraendert",
+                                          "unreachable": "Quelle gerade nicht erreichbar - Inhalt vom Stand unten"}[status],
+                           "as_of": dt.datetime.fromtimestamp(row["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")}
+                    if search:
+                        words = search.lower().split()
+                        res["matching_lines"] = [ln for ln in text.splitlines() if all(w in ln.lower() for w in words)][:200]
+                    else:
+                        res["text"] = text[:max_chars]
+                        res["text_truncated"] = len(text) > max_chars
+                    return res
+                res = await anyio.to_thread.run_sync(work)
+                if res is None:
+                    raise ToolError("Diese Adresse ist nicht in der Wissensbasis. Fuer andere Seiten selbst im Web "
+                                    "suchen; Moodle-Dateien mit moodle_read_file, OC-Seiten mit oc_read_page.")
+                self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="lmu_wissen_seite",
+                                 detail={"url": url[:100]})
+                return {"_security_notice": ocm.UNTRUSTED_NOTICE, **res}
+            return await fn_wrap()
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def lmu_wissen_quellen() -> Any:
+            """Which sources the LMU knowledge base covers, how many documents each, and when they were last
+            updated (public weekly; OC info weekly; the user's Moodle courses daily on use)."""
+            g, ctx, _ = self._grant_ctx(SCOPE_READ)
+
+            def work():
+                srcs = {x["id"]: x["name"] for x in wis.load_sources()}
+                runs = self.wissen.runs()
+                allowed = set(self._wissen_scopes(ctx, [], kick=False))
+                items, moodle_docs, moodle_courses = [], 0, 0
+                for st in self.wissen.stats():
+                    if st["scope"] not in allowed:
+                        continue
+                    if st["scope"].startswith("moodle:"):
+                        moodle_docs += st["docs"]
+                        moodle_courses += 1
+                        continue
+                    r = runs.get(st["source"], {})
+                    items.append({"collection": st["source"], "name": srcs.get(st["source"], "OC-Infoseiten (intern)"),
+                                  "documents": st["docs"], "pdfs": st["pdfs"],
+                                  "last_update": dt.datetime.fromtimestamp(r["finished"], kal.TZ).strftime("%Y-%m-%d")
+                                  if r.get("finished") else "laeuft"})
+                return {"sources": items, "moodle": {"courses_indexed": moodle_courses, "documents": moodle_docs},
+                        "not_included": "Pruefungsamt-Portal (Bot-Schutz), MMRS-Seiten (nur Uni-Netz; Promotion-Infos "
+                                        "stehen auf med.lmu.de)"}
+            return await anyio.to_thread.run_sync(work)
 
         @mcp.tool(annotations=SEND, structured_output=False)
         async def oc_book_course(

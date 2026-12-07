@@ -1,0 +1,588 @@
+"""Gebuendelte Wissensbasis fuer Medizinstudierende: Volltextsuche (SQLite FTS5) ueber
+
+* scope "public"        - oeffentliche Seiten + PDFs (Fakultaet, MeCuM+, LMU zentral, Fachschaft, IMPP, LPA, AEApprO, ...)
+                           -> woechentlicher Crawl (systemd-Timer), Quellen in deploy/wissen_quellen.json
+* scope "oc"            - Infoseiten/PDFs im OC (nur mit Login + MWN) -> wird mit dem Zugang einer Person mit
+                           OC-Zugriff aktualisiert und nur an Personen mit OC-Zugriff ausgegeben
+* scope "moodle:<id>"   - Inhalte eines Med.Moodle-Kurses -> nur fuer Personen, die in diesem Kurs eingeschrieben sind
+
+Crawler: hoeflich (robots.txt, 1 Anfrage/s pro Host, bedingte Abrufe), nur erlaubte Pfade.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import io
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import urllib.robotparser
+from collections import deque
+from pathlib import Path
+from typing import Callable, Iterable
+
+logging.getLogger("pypdf").setLevel(logging.CRITICAL)  # sehr lange Warnungen bei exotischen PDFs
+log = logging.getLogger("lmu_mail_mcp.wissen")
+DB_PATH = "/var/lib/lmu-mail-mcp/wissen.db"
+SOURCES_PATH = Path(__file__).resolve().parent.parent / "deploy" / "wissen_quellen.json"
+UA = "LMU-Bruecke-Wissen/1.0 (+https://lmu-mail.alexanderfesl.com; Wissenssuche fuer Medizinstudierende)"
+MAX_TEXT = 300_000
+MAX_DOC_BYTES = 25 * 1024 * 1024
+PDF_HOSTS = ("cms-cdn.lmu.de",)
+PDF_PATH_OK = ("/media/07-medizin/", "/media/contenthub/amtliche-veroeffentlichungen/", "/media/contenthub/")
+SKIP_EXT = (".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".mp4", ".mp3", ".zip", ".css", ".js",
+            ".ics", ".xml", ".rss", ".woff", ".woff2", ".ttf", ".xlsx", ".xls")
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS docs (
+    id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, scope TEXT NOT NULL, source TEXT NOT NULL,
+    title TEXT, text TEXT, kind TEXT, fetched REAL, etag TEXT, lastmod TEXT, hash TEXT, seen REAL, modified TEXT);
+CREATE INDEX IF NOT EXISTS docs_scope ON docs(scope, source);
+CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(title, text, content='docs', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN
+  INSERT INTO docs_fts(rowid, title, text) VALUES (new.id, new.title, new.text); END;
+CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
+  INSERT INTO docs_fts(docs_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text); END;
+CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
+  INSERT INTO docs_fts(docs_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
+  INSERT INTO docs_fts(rowid, title, text) VALUES (new.id, new.title, new.text); END;
+CREATE TABLE IF NOT EXISTS runs (source TEXT PRIMARY KEY, started REAL, finished REAL, pages INTEGER,
+    changed INTEGER, errors INTEGER, note TEXT);
+"""
+
+
+# --------------------------------------------------------------------------- Datenbank
+class WissenDB:
+    def __init__(self, path: str = DB_PATH, readonly: bool = False):
+        self.path = path
+        self._lock = threading.RLock()
+        if readonly:
+            self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False, timeout=30)
+        else:
+            self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=60)
+            self.db.executescript(SCHEMA)
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(docs)")}
+            if "modified" not in cols:
+                self.db.execute("ALTER TABLE docs ADD COLUMN modified TEXT")
+        self.db.row_factory = sqlite3.Row
+
+    def get(self, url: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self.db.execute("SELECT * FROM docs WHERE url=?", (url,)).fetchone()
+
+    def upsert(self, *, url: str, scope: str, source: str, title: str, text: str, kind: str, etag: str = "",
+               lastmod: str = "") -> bool:
+        """True, wenn neu oder geaendert."""
+        text = (text or "")[:MAX_TEXT]
+        h = hashlib.sha256((title + "\n" + text).encode()).hexdigest()
+        now = time.time()
+        with self._lock:
+            row = self.db.execute("SELECT id, hash FROM docs WHERE url=?", (url,)).fetchone()
+            if row and row["hash"] == h:
+                self.db.execute("UPDATE docs SET seen=?, fetched=?, etag=?, lastmod=?, scope=?, source=? WHERE id=?",
+                                (now, now, etag, lastmod, scope, source, row["id"]))
+                return False
+            if row:
+                self.db.execute("UPDATE docs SET scope=?, source=?, title=?, text=?, kind=?, fetched=?, etag=?, "
+                                "lastmod=?, hash=?, seen=? WHERE id=?",
+                                (scope, source, title, text, kind, now, etag, lastmod, h, now, row["id"]))
+            else:
+                self.db.execute("INSERT INTO docs (url, scope, source, title, text, kind, fetched, etag, lastmod, "
+                                "hash, seen) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                (url, scope, source, title, text, kind, now, etag, lastmod, h, now))
+            return True
+
+    def touch(self, url: str) -> None:
+        with self._lock:
+            self.db.execute("UPDATE docs SET seen=? WHERE url=?", (time.time(), url))
+
+    def prune(self, source: str, older_than: float) -> int:
+        with self._lock:
+            return self.db.execute("DELETE FROM docs WHERE source=? AND seen<?", (source, older_than)).rowcount
+
+    def run(self, source: str, **kw) -> None:
+        with self._lock:
+            self.db.execute("INSERT OR IGNORE INTO runs (source) VALUES (?)", (source,))
+            cols = ", ".join(f"{k}=?" for k in kw)
+            self.db.execute(f"UPDATE runs SET {cols} WHERE source=?", (*kw.values(), source))
+
+    def runs(self) -> dict[str, dict]:
+        with self._lock:
+            return {r["source"]: dict(r) for r in self.db.execute("SELECT * FROM runs")}
+
+    def stats(self) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.db.execute(
+                "SELECT source, scope, COUNT(*) docs, SUM(kind='pdf') pdfs, MAX(fetched) last FROM docs "
+                "GROUP BY source, scope ORDER BY source")]
+
+    def search(self, query: str, scopes: Iterable[str], *, source: str | None = None, limit: int = 10) -> list[dict]:
+        scopes = list(scopes)
+        if not scopes:
+            return []
+        words = [w for w in re.findall(r"[\w\-]+", query.lower()) if len(w) > 1][:12]
+        if not words:
+            return []
+        out: list[dict] = []
+        for mode in ("and", "or"):
+            terms = [f'"{w}"*' if len(w) >= 4 else f'"{w}"' for w in words]
+            match = (" AND " if mode == "and" else " OR ").join(terms)
+            sql = ("SELECT d.url, d.title, d.scope, d.source, d.kind, d.fetched, d.modified, "
+                   "snippet(docs_fts, 1, '«', '»', ' … ', 28) AS snip, bm25(docs_fts, 8.0, 1.0) AS score "
+                   "FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH ? AND d.scope IN (%s)"
+                   % ",".join("?" * len(scopes)))
+            args: list = [match, *scopes]
+            if source:
+                sql += " AND d.source = ?"
+                args.append(source)
+            sql += " ORDER BY score LIMIT ?"
+            args.append(limit)
+            with self._lock:
+                try:
+                    out = [dict(r) for r in self.db.execute(sql, args)]
+                except sqlite3.OperationalError as ex:
+                    log.warning("FTS-Fehler: %s", ex)
+                    out = []
+            if out or len(words) == 1:
+                break
+        return out
+
+
+# --------------------------------------------------------------------------- Extraktion
+def _clean(s: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+
+
+def extract_html(url: str, page: str) -> tuple[str, str, list[str]]:
+    """-> (Titel, Haupttext, Links)"""
+    from .mailbox import html_to_text
+    t = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    title = _clean(t.group(1)) if t else url
+    links = []
+    for h in re.findall(r'<a\s[^>]*href=["\']([^"\'#]+)', page, re.I):
+        h = html.unescape(h).strip()
+        if h.startswith(("mailto:", "tel:", "javascript:")):
+            continue
+        links.append(urllib.parse.urljoin(url, h))
+    body = page
+    for pat in (r"<main\b.*?</main>", r'<div[^>]+(?:id|role)="(?:main|content|main-content)"[^>]*>.*',
+                r'<article\b.*?</article>', r'id="main-content".*'):
+        m = re.search(pat, page, re.S | re.I)
+        if m and len(_clean(m.group(0))) > 200:
+            body = m.group(0)
+            break
+    body = re.sub(r"<(script|style|nav|header|footer|noscript|form|svg)\b.*?</\1>", " ", body, flags=re.S | re.I)
+    text = html_to_text(body)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return title, text, links
+
+
+def extract_pdf(data: bytes) -> tuple[str, str]:
+    import logging as _lg
+    _lg.getLogger("pypdf").setLevel(_lg.ERROR)
+    from pypdf import PdfReader
+    r = PdfReader(io.BytesIO(data))
+    title = ""
+    try:
+        title = (r.metadata.title or "") if r.metadata else ""
+    except Exception:
+        pass
+    return title, "\n".join((p.extract_text() or "") for p in r.pages[:300])
+
+
+def decode_html(data: bytes, content_type: str) -> str:
+    m = re.search(r"charset=([\w-]+)", content_type or "", re.I) or \
+        re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', data[:4000], re.I)
+    cs = m.group(1).decode() if m and isinstance(m.group(1), bytes) else (m.group(1) if m else "utf-8")
+    try:
+        return data.decode(cs, errors="replace")
+    except LookupError:
+        return data.decode("utf-8", errors="replace")
+
+
+def norm_url(u: str, keep_query: bool = False) -> str:
+    p = urllib.parse.urlsplit(u)
+    q = p.query if keep_query else ""
+    path = p.path or "/"
+    return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(), path, q, ""))
+
+
+# --------------------------------------------------------------------------- Crawler (oeffentlich)
+class PublicFetcher:
+    def __init__(self):
+        self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+        self._last: dict[str, float] = {}
+
+    def allowed(self, url: str) -> bool:
+        host = urllib.parse.urlsplit(url).netloc
+        if host not in self._robots:
+            rp = urllib.robotparser.RobotFileParser()
+            try:
+                req = urllib.request.Request(f"https://{host}/robots.txt", headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    rp.parse(r.read(500_000).decode("utf-8", "replace").splitlines())
+            except Exception:
+                rp = None
+            self._robots[host] = rp
+        rp = self._robots[host]
+        return True if rp is None else rp.can_fetch(UA, url)
+
+    def fetch(self, url: str, etag: str = "", lastmod: str = ""):
+        host = urllib.parse.urlsplit(url).netloc
+        wait = 1.0 - (time.time() - self._last.get(host, 0))
+        if wait > 0:
+            time.sleep(wait)
+        self._last[host] = time.time()
+        hdr = {"User-Agent": UA, "Accept-Language": "de,en;q=0.5"}
+        if etag:
+            hdr["If-None-Match"] = etag
+        if lastmod:
+            hdr["If-Modified-Since"] = lastmod
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=40) as r:
+                data = r.read(MAX_DOC_BYTES + 1)
+                if len(data) > MAX_DOC_BYTES:
+                    return 413, r.geturl(), "", b"", {}
+                return r.status, r.geturl(), r.headers.get_content_type() or "", data, dict(r.headers)
+        except urllib.error.HTTPError as ex:
+            return ex.code, url, "", b"", {}
+        except Exception:
+            return 0, url, "", b"", {}
+
+
+def _allowed_url(url: str, src: dict) -> str | None:
+    """'page' fuer erlaubte Seiten, 'pdf' fuer erlaubte PDFs, sonst None."""
+    p = urllib.parse.urlsplit(url)
+    if p.scheme != "https" or any(p.path.lower().endswith(x) for x in SKIP_EXT):
+        return None
+    if any(d in url for d in src.get("deny", [])):
+        return None
+    is_pdf = p.path.lower().endswith(".pdf")
+    if is_pdf and p.netloc in PDF_HOSTS and p.path.startswith(PDF_PATH_OK):
+        return "pdf"
+    for a in src.get("allow", []):
+        if url.startswith(a):
+            return "pdf" if is_pdf else "page"
+    return None
+
+
+def crawl_source(db: WissenDB, src: dict, fetcher: PublicFetcher, *, max_seconds: float = 3 * 3600,
+                 log_fn: Callable[[str], None] = print) -> dict:
+    sid, keep_q = src["id"], src.get("keep_query", False)
+    started = time.time()
+    db.run(sid, started=started, note="laeuft")
+    queue = deque(norm_url(s, keep_q) for s in src["seeds"])
+    seen: set[str] = set(queue)
+    pages = changed = errors = 0
+    max_pages = src.get("max_pages", 300)
+    while queue and pages < max_pages and time.time() - started < max_seconds:
+        url = queue.popleft()
+        if not fetcher.allowed(url):
+            continue
+        old = db.get(url)
+        # Bedingter Abruf nur fuer PDFs; HTML-Seiten werden immer geholt (wir brauchen ihre Links)
+        cond = old is not None and old["kind"] == "pdf"
+        status, final, ctype, data, hdr = fetcher.fetch(url, old["etag"] if cond else "", old["lastmod"] if cond else "")
+        pages += 1
+        if status == 304 and old:
+            db.touch(url)
+            continue
+        if status != 200 or not data:
+            errors += status not in (404, 410, 403)
+            continue
+        final = norm_url(final, keep_q)
+        etag, lastmod = hdr.get("ETag", ""), hdr.get("Last-Modified", "")
+        try:
+            if ctype == "application/pdf" or data[:5] == b"%PDF-":
+                title, text = extract_pdf(data)
+                fname = urllib.parse.unquote(final.rsplit("/", 1)[-1])
+                if not title or len(title) < 6 or re.search(r"\.(docx?|pdf|odt|indd|pptx?)$|^microsoft|^untitled|^titel",
+                                                            title, re.I):
+                    first = next((ln.strip() for ln in text.splitlines() if len(ln.strip()) > 15), "")
+                    title = f"{first[:90]} ({fname})" if first else fname
+                kind, links = "pdf", []
+            elif "html" in ctype:
+                title, text, links = extract_html(final, decode_html(data, hdr.get("Content-Type", "")))
+                kind = "page"
+            else:
+                continue
+        except Exception as ex:  # noqa: BLE001
+            errors += 1
+            log_fn(f"  Fehler beim Auslesen {url}: {type(ex).__name__}")
+            continue
+        if len(text) >= 40:
+            changed += db.upsert(url=final, scope="public", source=sid, title=title, text=text, kind=kind,
+                                 etag=etag, lastmod=lastmod)
+            with db._lock:
+                db.db.execute("UPDATE docs SET modified=? WHERE url=?", (_doc_date(kind, data, hdr), final))
+        for link in links:
+            n = norm_url(link, keep_q)
+            if n not in seen and _allowed_url(n, src):
+                seen.add(n)
+                queue.append(n)
+    if pages and not queue or pages >= max_pages:
+        removed = db.prune(sid, started - 60)
+    else:
+        removed = 0
+    db.run(sid, finished=time.time(), pages=pages, changed=changed, errors=errors,
+           note=f"ok, {removed} veraltete entfernt" + (" (Limit erreicht)" if pages >= max_pages else ""))
+    log_fn(f"{sid}: {pages} abgerufen, {changed} neu/geaendert, {errors} Fehler, {removed} entfernt "
+           f"({time.time() - started:.0f}s)")
+    return {"source": sid, "pages": pages, "changed": changed, "errors": errors}
+
+
+def load_sources() -> list[dict]:
+    return json.loads(SOURCES_PATH.read_text())
+
+
+def crawl_public(only: str | None = None) -> None:
+    db = WissenDB()
+    fetcher = PublicFetcher()
+    for src in load_sources():
+        if only and src["id"] != only:
+            continue
+        try:
+            crawl_source(db, src, fetcher)
+        except Exception as ex:  # noqa: BLE001
+            log.exception("Crawl %s fehlgeschlagen", src["id"])
+            db.run(src["id"], finished=time.time(), note=f"Fehler: {type(ex).__name__}")
+
+
+if __name__ == "__main__":
+    import sys
+    logging.basicConfig(level=logging.INFO)
+    if len(sys.argv) >= 2 and sys.argv[1] == "crawl":
+        crawl_public(sys.argv[2] if len(sys.argv) > 2 else None)
+    elif len(sys.argv) >= 3 and sys.argv[1] == "search":
+        for h in WissenDB(readonly=True).search(" ".join(sys.argv[2:]), ["public", "oc"], limit=8):
+            print(f"{h['score']:.2f} [{h['source']}] {h['title'][:80]}\n     {h['url']}\n     {h['snip'][:200]}")
+    else:
+        print("Aufruf: python -m lmu_mail_mcp.wissen crawl [quelle] | search WOERTER")
+
+
+# --------------------------------------------------------------------------- Indexer hinter dem Login
+OC_SEEDS = ["/de/node/183669", "/de/node/396765", "/de/node/321611", "/de/node/1170602", "/de/node/338310",
+            "/de/node/338311", "/de/node/182344", "/de/m6-antrag"]
+OC_FOLLOW = re.compile(r"^/(?:de/node/\d+|sites/default/(?:public|files)/[^?#]+\.pdf)$", re.I)
+
+
+def index_oc(db: WissenDB, oc_service, ctx, *, max_docs: int = 300, chunk: int = 35,
+             log_fn: Callable[[str], None] = log.info) -> dict:
+    """OC-Infoseiten + PDFs (nicht Kurse/Buchungen) -> scope 'oc'. Laeuft in Haeppchen (Tunnel max. ~10 min)."""
+    from .kalender import OC_BASE
+    from .oc import extract_document
+    started = time.time()
+    db.run("oc-intern", started=started, note="laeuft")
+    queue = deque(OC_SEEDS)
+    seen = set(queue)
+    stored = changed = 0
+    while queue and stored < max_docs:
+        batch = [queue.popleft() for _ in range(min(chunk, len(queue)))]
+
+        def work(c, batch=batch):
+            nonlocal stored, changed
+            for path in batch:
+                try:
+                    if path.lower().endswith(".pdf"):
+                        qpath = urllib.parse.quote(path, safe="/")   # Leerzeichen/Umlaute in Dateinamen
+                        ctype, name, data = c.download(qpath, MAX_DOC_BYTES)
+                        text, _ = extract_document(name or path.rsplit("/", 1)[-1], ctype, data)
+                        if text and len(text) > 40:
+                            fname = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                            first = next((ln.strip() for ln in text.splitlines() if len(ln.strip()) > 15), "")
+                            changed += db.upsert(url=OC_BASE + qpath, scope="oc", source="oc-intern",
+                                                 title=f"{first[:90]} ({fname})" if first else fname, text=text, kind="pdf")
+                            stored += 1
+                        continue
+                    r = c.get(path)
+                    if r.status != 200 or "node-oc-course" in r.text[:200000]:
+                        continue  # Kursseiten (mit Buchen-Knopf) nicht aufnehmen
+                    title, text, links = extract_html(OC_BASE + path, r.text)
+                    if len(text) > 80:
+                        changed += db.upsert(url=OC_BASE + path, scope="oc", source="oc-intern",
+                                             title=title.replace(" | LMU", ""), text=text, kind="page")
+                        stored += 1
+                    for link in links:
+                        p = urllib.parse.urlsplit(link)
+                        if p.netloc and p.netloc != urllib.parse.urlsplit(OC_BASE).netloc:
+                            continue
+                        lp = urllib.parse.unquote(p.path) if p.path.lower().endswith(".pdf") else p.path
+                        if OC_FOLLOW.match(lp) and lp not in seen and len(seen) < max_docs * 3:
+                            seen.add(lp)
+                            queue.append(lp)
+                except Exception as ex:  # noqa: BLE001
+                    log_fn(f"OC-Index {path}: {type(ex).__name__}")
+                time.sleep(0.5)
+        oc_service._run(ctx, work)
+    removed = db.prune("oc-intern", started - 60) if not queue else 0
+    db.run("oc-intern", finished=time.time(), pages=stored, changed=changed, errors=0,
+           note=f"ok, {removed} veraltete entfernt")
+    return {"stored": stored, "changed": changed}
+
+
+def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: int = 150,
+                        max_file_mb: int = 20, prune: bool = True) -> dict:
+    """Ein Med.Moodle-Kurs -> scope 'moodle:<id>' (Struktur, Seiten, Ankuendigungen, Dateien als Text)."""
+    from .oc import extract_document
+    cid, cname = course["course_id"], course["name"] or f"Kurs {course['course_id']}"
+    sid = f"moodle:{cid}"
+    started = time.time()
+    db.run(sid, started=started, note="laeuft")
+    base = moodle.base
+    changed = files = 0
+    secs = moodle.call(ctx, "core_course_get_contents", courseid=cid)
+    from .moodle import _clean_html
+    for s in secs:
+        sname = s.get("name") or f"Abschnitt {s.get('section')}"
+        if s.get("summary"):
+            changed += db.upsert(url=f"{base}/course/view.php?id={cid}#section-{s.get('section')}", scope=sid,
+                                 source=sid, title=f"{cname} › {sname}", text=_clean_html(s["summary"], 20000),
+                                 kind="moodle")
+        for m in s.get("modules", []):
+            if not m.get("uservisible", True):
+                continue
+            mtitle = f"{cname} › {sname} › {m.get('name')}"
+            parts = [f"Typ: {m.get('modname')}"]
+            if m.get("description"):
+                parts.append(_clean_html(m["description"], 20000))
+            fl = [f for f in m.get("contents", []) or [] if f.get("type") == "file"]
+            if fl:
+                parts.append("Dateien: " + ", ".join(f.get("filename", "") for f in fl[:60]))
+            url = m.get("url") or f"{base}/mod/{m.get('modname')}/view.php?id={m['id']}"
+            # Seiten (mod_page): Inhalt steckt in index.html
+            if m.get("modname") == "page":
+                idx = next((f for f in fl if f.get("filename") == "index.html"), None)
+                old = db.get(url)
+                if idx and old and old["lastmod"] == str(idx.get("timemodified")):
+                    db.touch(url)
+                    continue
+                if idx:
+                    try:
+                        name, ctype, data = moodle.download_raw(ctx, idx["fileurl"], 5 * 1024 * 1024)
+                        text, _ = extract_document("index.html", "text/html", data)
+                        parts.append(text or "")
+                    except Exception:
+                        pass
+            pidx = next((f for f in fl if f.get("filename") == "index.html"), None) if m.get("modname") == "page" else None
+            changed += db.upsert(url=url, scope=sid, source=sid, title=mtitle, text="\n\n".join(parts), kind="moodle",
+                                 lastmod=str(pidx.get("timemodified")) if pidx else "")
+            ts = max([f.get("timemodified") or 0 for f in fl] + [0])
+            if ts:
+                with db._lock:
+                    db.db.execute("UPDATE docs SET modified=? WHERE url=?",
+                                  (time.strftime("%Y-%m-%d", time.localtime(ts)), url))
+            if m.get("modname") in ("resource", "folder"):
+                for f in fl:
+                    if files >= max_files:
+                        break
+                    fn = (f.get("filename") or "").lower()
+                    if not fn.endswith((".pdf", ".docx", ".pptx", ".odt", ".txt")) or \
+                            (f.get("filesize") or 0) > max_file_mb * 1024 * 1024:
+                        continue
+                    furl = (f.get("fileurl") or "").split("?")[0]
+                    old = db.get(furl)
+                    if old and old["lastmod"] == str(f.get("timemodified")):
+                        db.touch(furl)
+                        continue
+                    try:
+                        name, ctype, data = moodle.download_raw(ctx, f["fileurl"], max_file_mb * 1024 * 1024)
+                        text, _ = extract_document(name, ctype, data)
+                    except Exception:
+                        continue
+                    files += 1
+                    if text and len(text) > 40:
+                        changed += db.upsert(url=furl, scope=sid, source=sid, title=f"{mtitle} › {f.get('filename')}",
+                                             text=text, kind="pdf", lastmod=str(f.get("timemodified")))
+                        with db._lock:
+                            db.db.execute("UPDATE docs SET modified=? WHERE url=?", (time.strftime(
+                                "%Y-%m-%d", time.localtime(f.get("timemodified") or time.time())), furl))
+                    time.sleep(0.3)
+    # Ankuendigungen / Foren
+    try:
+        for fo in moodle.call(ctx, "mod_forum_get_forums_by_courses", courseids=[cid])[:5]:
+            d = moodle.call(ctx, "mod_forum_get_forum_discussions", forumid=fo["id"], sortorder=1, page=0, perpage=50)
+            for x in d.get("discussions", []):
+                changed += db.upsert(url=f"{base}/mod/forum/discuss.php?d={x.get('discussion')}", scope=sid,
+                                     source=sid, title=f"{cname} › {fo.get('name')} › {x.get('subject') or x.get('name')}",
+                                     text=_clean_html(x.get("message"), 20000), kind="forum")
+    except Exception:
+        pass
+    removed = db.prune(sid, started - 60) if prune else 0
+    if prune:
+        db.run(sid, finished=time.time(), pages=files, changed=changed, errors=0, note=f"{cname[:80]} | {removed} entfernt")
+    return {"course_id": cid, "changed": changed, "files": files}
+
+
+def course_stale(db: WissenDB, cid: int, max_age_s: float) -> bool:
+    r = db.runs().get(f"moodle:{cid}")
+    return not r or not r.get("finished") or time.time() - r["finished"] > max_age_s
+
+
+# --------------------------------------------------------------------------- Live-Pruefung (Aktualitaet)
+def _doc_date(kind: str, data: bytes, hdr: dict) -> str:
+    """Bestes verfuegbares Aenderungsdatum (YYYY-MM-DD): PDF-Metadaten, sonst HTTP Last-Modified."""
+    if kind == "pdf":
+        m = re.search(rb"/ModDate\s*\(D:(\d{8})", data[:200000]) or re.search(rb"/CreationDate\s*\(D:(\d{8})", data[:200000])
+        if m:
+            d = m.group(1).decode()
+            return f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+    lm = hdr.get("Last-Modified", "")
+    if lm:
+        try:
+            from email.utils import parsedate_to_datetime
+            return parsedate_to_datetime(lm).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return ""
+
+
+def live_refresh_public(db: WissenDB, url: str, timeout: float = 8.0) -> dict:
+    """Oeffentliche Seite/PDF jetzt bei der Quelle pruefen; Index aktualisieren.
+    -> {"status": "unchanged"|"updated"|"gone"|"unreachable", "row": aktueller Datensatz oder None}"""
+    row = db.get(url)
+    if not row or row["scope"] != "public":
+        return {"status": "unreachable", "row": row}
+    hdr = {"User-Agent": UA, "Accept-Language": "de,en;q=0.5"}
+    if row["etag"]:
+        hdr["If-None-Match"] = row["etag"]
+    if row["lastmod"] and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["lastmod"] or ""):
+        hdr["If-Modified-Since"] = row["lastmod"]
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=timeout) as r:
+            data = r.read(MAX_DOC_BYTES + 1)
+            ctype, rh = r.headers.get_content_type() or "", dict(r.headers)
+    except urllib.error.HTTPError as ex:
+        if ex.code == 304:
+            db.touch(url)
+            return {"status": "unchanged", "row": db.get(url)}
+        if ex.code in (404, 410):
+            with db._lock:
+                db.db.execute("DELETE FROM docs WHERE url=?", (url,))
+            return {"status": "gone", "row": None}
+        return {"status": "unreachable", "row": row}
+    except Exception:
+        return {"status": "unreachable", "row": row}
+    try:
+        if ctype == "application/pdf" or data[:5] == b"%PDF-":
+            title, text = extract_pdf(data)
+            title = row["title"] if not title or len(title) < 6 else title
+            kind = "pdf"
+        else:
+            title, text, _ = extract_html(url, decode_html(data, rh.get("Content-Type", "")))
+            kind = "page"
+    except Exception:
+        return {"status": "unreachable", "row": row}
+    changed = db.upsert(url=url, scope="public", source=row["source"], title=title, text=text, kind=kind,
+                        etag=rh.get("ETag", ""), lastmod=rh.get("Last-Modified", ""))
+    with db._lock:
+        db.db.execute("UPDATE docs SET modified=? WHERE url=?", (_doc_date(kind, data, rh), url))
+    return {"status": "updated" if changed else "unchanged", "row": db.get(url)}

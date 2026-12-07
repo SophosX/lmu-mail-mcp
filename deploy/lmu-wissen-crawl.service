@@ -1,0 +1,19 @@
+[Unit]
+Description=LMU-Bruecke: oeffentliche Wissensbasis Medizinstudium aktualisieren
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=lmumail
+Group=lmumail
+ExecStart=/opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.wissen crawl
+WorkingDirectory=/opt/lmu-mail-mcp
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/lmu-mail-mcp
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=1G
+TimeoutStartSec=6h

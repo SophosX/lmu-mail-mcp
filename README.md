@@ -6,7 +6,7 @@ zusaetzlich ihren **Stundenplan aus dem OC** (Campusportal der Medizinischen Fak
 Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Streamable HTTP)
 
 ## Architektur
-- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 47 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
+- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 50 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
 - `oauth.py` – eigener OAuth-2.1-Autorisierungsserver (DCR, PKCE, Refresh-Rotation, Widerruf) + API-Schluessel
 - `web.py` – Anmeldeseite `/connect` (LMU-Login + Rechteauswahl), Portal `/konto`, `/datenschutz`, `/impressum`
 - `mailbox.py` – IMAP/SMTP (Studierende: studlmu.lrz.de / postout.lrz.de; Beschaeftigte: xmail.mwn.de, standardmaessig AUS)
@@ -68,6 +68,17 @@ StringSession verschluesselt mit scrypt(LMU-Passwort, Salz) in `tg_accounts` -> 
 nutzbar, LMU-Passwortwechsel = neu verbinden. Client je Person 10 min im RAM (receive_updates=False,
 flood_sleep_threshold=20). Tools: `telegram_manage`, `telegram_list_chats`, `telegram_get_messages` (Paging),
 `telegram_search_messages`, `telegram_read_file`, `telegram_download_file`. Geraet heisst "LMU-Bruecke (Server)".
+
+### Wissenssuche (`wissen.py`, DB `/var/lib/lmu-mail-mcp/wissen.db`, SQLite FTS5)
+Drei Ebenen, eine Suche (`lmu_suche`): scope `public` (Quellen in `deploy/wissen_quellen.json`, Crawler
+`python -m lmu_mail_mcp.wissen crawl [quelle]`, Timer `lmu-wissen-crawl.timer` taeglich 04:30, robots.txt, 1 req/s/Host),
+scope `oc` (OC-Infoseiten + PDFs via Tunnel einer Person mit OC-Zugang, Flag `oc_ok`; Kursseiten ausgeschlossen;
+taeglich bei Nutzung), scope `moodle:<kurs>` (Struktur, Seiten, Foren, Dateien; nur fuer Eingeschriebene; alle 6 h bei
+Nutzung, nur geaenderte Dateien). Hintergrund-Jobs halten Zugangsdaten nur fuer ihre Dauer im RAM.
+Aktualitaet: `lmu_suche` prueft die Top-Web-Treffer live (304/200/404), `lmu_wissen_seite` holt jedes Dokument beim
+Oeffnen live (Web direkt, OC via Tunnel, Moodle via API); weggefallene Seiten werden entfernt. Treffer tragen
+`document_date` (PDF-Metadaten/Last-Modified) und `last_checked`. Nicht enthalten: Pruefungsamt-Portal (Bot-Schutz),
+MMRS (nur MWN). Tools: `lmu_suche`, `lmu_wissen_seite`, `lmu_wissen_quellen`.
 
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.

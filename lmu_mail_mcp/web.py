@@ -439,6 +439,13 @@ Assistenten koennen nur die Gruppen und Kanaele lesen, die du auf der Telegram-S
 Dateien); private Chats werden nie angeboten, gesendet wird nichts. Nachrichten werden nicht gespeichert, sondern bei
 Bedarf direkt bei Telegram abgerufen. Bitte beachte: Was dein Assistent liest, enthaelt Nachrichten anderer
 Gruppenmitglieder und geht an den jeweiligen KI-Anbieter.</p>
+<h2>Wissenssuche Medizinstudium</h2>
+<p>Der Dienst haelt eine Suchdatenbank mit oeffentlichen Seiten und PDFs rund ums Medizinstudium (Fakultaet, MeCuM+,
+LMU, Fachschaft, IMPP, Landespruefungsamt, Approbationsordnung, PJ-Portal, Studierendenwerk; taeglich aktualisiert).
+Zusaetzlich werden Infoseiten des OC (nur fuer Personen mit OC-Zugang sichtbar) und Inhalte der Med.Moodle-Kurse
+(nur fuer in diesem Kurs Eingeschriebene sichtbar) mit dem Zugang der jeweils suchenden Person indexiert; dafuer
+bleiben deren Zugangsdaten waehrend der Indexierung im Arbeitsspeicher. Treffer werden beim Oeffnen live bei der
+Quelle geprueft. Suchbegriffe werden nicht protokolliert.</p>
 <h2>Datei-Downloads</h2>
 <p>Moechtest du eine Datei aus OC, Med.Moodle oder einen E-Mail-Anhang selbst haben, laedt der Dienst sie auf Anfrage deines Assistenten
 und erzeugt einen geheimen Download-Link. Die Datei liegt nur im Arbeitsspeicher, der Link gilt
