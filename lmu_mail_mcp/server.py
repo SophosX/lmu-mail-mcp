@@ -209,8 +209,9 @@ class App:
         except tgm.TgError as ex:
             self.store.audit(email=g.email, grant_id=g.id, client=client_label, action=action,
                              detail={**detail, "error": str(ex)[:200]}, ok=False)
-            link = self.tg.create_link(ctx.email, key)
-            raise ToolError(f"{ex} Persoenlicher Link zum Verbinden/Freigeben (30 min gueltig): {link}")
+            # Kein Link in der Fehlermeldung: Tool-Fehler landen im Server-Log, der Link ist geheim.
+            raise ToolError(f"{ex} Zum Verbinden oder Freigeben telegram_manage aufrufen und der Person den Link "
+                            f"geben.")
         except Exception as ex:  # noqa: BLE001
             if type(ex).__name__ == "FloodWaitError":
                 raise ToolError(f"Telegram bittet um Geduld: bitte in {getattr(ex, 'seconds', 60)} s erneut versuchen.")

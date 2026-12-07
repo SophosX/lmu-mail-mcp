@@ -327,8 +327,7 @@ class TelegramService:
     def _check_chat(self, email: str, chat_id: int) -> dict:
         allowed = self._allowed(email)
         if chat_id not in allowed:
-            raise TgError("Diese Gruppe ist nicht freigegeben. Freigaben verwaltet die Person selbst ueber "
-                          "telegram_manage (Link).")
+            raise TgError("Diese Gruppe ist nicht freigegeben; Freigaben verwaltet die Person selbst.")
         return allowed[chat_id]
 
     @staticmethod
