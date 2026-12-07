@@ -409,17 +409,6 @@ def crawl_public(only: str | None = None) -> None:
             db.run(src["id"], finished=time.time(), note=f"Fehler: {type(ex).__name__}")
 
 
-if __name__ == "__main__":
-    import sys
-    logging.basicConfig(level=logging.INFO)
-    if len(sys.argv) >= 2 and sys.argv[1] == "crawl":
-        crawl_public(sys.argv[2] if len(sys.argv) > 2 else None)
-    elif len(sys.argv) >= 3 and sys.argv[1] == "search":
-        for h in WissenDB(readonly=True).search(" ".join(sys.argv[2:]), ["public", "oc"], limit=8):
-            print(f"{h['score']:.2f} [{h['source']}] {h['title'][:80]}\n     {h['url']}\n     {h['snip'][:200]}")
-    else:
-        print("Aufruf: python -m lmu_mail_mcp.wissen crawl [quelle] | search WOERTER")
-
 
 # --------------------------------------------------------------------------- Indexer hinter dem Login
 OC_SEEDS = ["/de/node/183669", "/de/node/396765", "/de/node/321611", "/de/node/1170602", "/de/node/338310",
@@ -739,3 +728,14 @@ def import_altfragen(db: WissenDB, pdf_dir: str, owner_email: str, log_fn=print)
     db.run(scope, started=started, finished=time.time(), pages=total, changed=total, errors=0,
            note=f"Import {len(per_subject)} Faecher, {removed} alte entfernt")
     return {"questions": total, "subjects": per_subject}
+
+if __name__ == "__main__":
+    import sys
+    logging.basicConfig(level=logging.INFO)
+    if len(sys.argv) >= 2 and sys.argv[1] == "crawl":
+        crawl_public(sys.argv[2] if len(sys.argv) > 2 else None)
+    elif len(sys.argv) >= 3 and sys.argv[1] == "search":
+        for h in WissenDB(readonly=True).search(" ".join(sys.argv[2:]), ["public", "oc"], limit=8):
+            print(f"{h['score']:.2f} [{h['source']}] {h['title'][:80]}\n     {h['url']}\n     {h['snip'][:200]}")
+    else:
+        print("Aufruf: python -m lmu_mail_mcp.wissen crawl [quelle] | search WOERTER")
