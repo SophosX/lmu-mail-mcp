@@ -57,6 +57,9 @@
     "max_pages": 900,
     "deny_regex": [
       "/career-service/(?![^?#]*medizin)"
+    ],
+    "deny_title": [
+      "JURISTISCHEN FAKULTÄT"
     ]
   },
   {

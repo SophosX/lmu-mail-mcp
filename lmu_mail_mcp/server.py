@@ -441,7 +441,7 @@ class App:
     def _hit(h: dict) -> dict:
         label = {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(
             h["scope"], "Altfragen" if h["scope"].startswith("altfragen:") else "Moodle")
-        return {"source": label, "collection": h["source"], "title": h["title"], "url": h["url"],
+        return {"source": label, "collection": h["source"], "scope": h["scope"], "title": h["title"], "url": h["url"],
                 "snippet": h["snip"], "type": h["kind"], "document_date": h.get("modified") or None,
                 "last_checked": dt.datetime.fromtimestamp(h["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")
                 if h["fetched"] else None,
@@ -622,9 +622,14 @@ class App:
         if "mail" in srcs:
             try:
                 acct = self._acct_for(g, ctx)
+                # Natuerliche Frage -> Stichwort-Gruppen (Stamm, Synonyme) statt woertlicher Volltextsuche
+                groups = [[re.sub(r'["*]', "", a) for a in g] for g in wis.query_groups(query)]
+                groups = [[a for a in g if len(a) >= 3] for g in groups]
+                groups = [g for g in groups if g] or [[query]]
                 res = await anyio.to_thread.run_sync(lambda: self._imap(acct, lambda c: mb.search_messages(
-                    c, folder="INBOX", all_folders=True, text=query, from_addr=None, to_addr=None, subject=None,
-                    body=None, since=None, before=None, unread=None, flagged=None, limit=min(limit, 10))))
+                    c, folder="INBOX", all_folders=True, text=None, from_addr=None, to_addr=None, subject=None,
+                    body=None, since=None, before=None, unread=None, flagged=None, limit=min(limit, 10),
+                    text_groups=groups)))
                 out["mail"] = res.get("messages", res) if isinstance(res, dict) else res
             except Exception as ex:  # noqa: BLE001
                 notes.append(f"Mail-Suche fehlgeschlagen ({str(ex)[:80]}).")

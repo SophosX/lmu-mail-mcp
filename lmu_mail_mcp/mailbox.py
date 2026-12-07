@@ -511,11 +511,22 @@ def list_messages(client, folder: str, limit: int, offset: int, unread_only: boo
 
 def search_messages(client, *, folder: str | None, all_folders: bool, text: str | None, from_addr: str | None,
                     to_addr: str | None, subject: str | None, body: str | None, since: str | None,
-                    before: str | None, unread: bool | None, flagged: bool | None, limit: int) -> dict:
+                    before: str | None, unread: bool | None, flagged: bool | None, limit: int,
+                    text_groups: list[list[str]] | None = None) -> dict:
+    """text_groups: Stichwort-Gruppen (je Gruppe ODER, Gruppen untereinander UND), z. B. aus wissen.query_groups."""
     crit: list[Any] = []
     for key, val in (("TEXT", text), ("FROM", from_addr), ("TO", to_addr), ("SUBJECT", subject), ("BODY", body)):
         if val:
             crit += [key, val]
+    for group in (text_groups or [])[:3]:
+        alts = [a for a in group if a][:4]
+        if not alts:
+            continue
+        # flache Praefix-Schreibweise "OR TEXT a OR TEXT b TEXT c" (ohne Klammern: robuster bei Servern und
+        # imapclient reicht den Zeichensatz an verschachtelte Listen nicht weiter)
+        crit += ["OR"] * (len(alts) - 1)
+        for a in alts:
+            crit += ["TEXT", a]
     d_since, d_before = _parse_date(since, "since"), _parse_date(before, "before")
     if d_since:
         crit += ["SINCE", d_since]

@@ -1,0 +1,40 @@
+import { Loader2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { api, ApiError, type Me } from "./lib/api";
+import { navigate, useLocation } from "./lib/router";
+import { DocumentPage } from "./pages/Document";
+import { Login } from "./pages/Login";
+import { MailPage } from "./pages/Mail";
+import { SearchPage } from "./pages/Search";
+import { SourcesPage } from "./pages/Sources";
+
+export default function App() {
+  const [me, setMe] = useState<Me | null | undefined>(undefined);
+  const { path } = useLocation();
+  const loadMe = useCallback(() => {
+    api.me().then(setMe).catch((e) => { if (e instanceof ApiError && e.status === 401) setMe(null); else setMe(null); });
+  }, []);
+  useEffect(() => {
+    loadMe();
+    const out = () => setMe(null);
+    window.addEventListener("studi:logout", out);
+    return () => window.removeEventListener("studi:logout", out);
+  }, [loadMe]);
+
+  const logout = async () => {
+    try { await api.logout(); } catch { /* egal */ }
+    setMe(null);
+    navigate("/", true);
+  };
+
+  if (me === undefined)
+    return <div className="flex min-h-dvh items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-zinc-300" /></div>;
+  if (me === null) return <Login onLogin={loadMe} />;
+  const props = { me, onLogout: logout };
+  switch (path) {
+    case "/dokument": return <DocumentPage {...props} />;
+    case "/mail": return <MailPage {...props} />;
+    case "/quellen": return <SourcesPage {...props} />;
+    default: return <SearchPage {...props} />;
+  }
+}

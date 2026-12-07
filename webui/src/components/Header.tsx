@@ -1,0 +1,70 @@
+import { LogOut, Moon, Search, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import type { Me } from "../lib/api";
+import { useLocation } from "../lib/router";
+import { cn } from "../lib/utils";
+import { Logo } from "./Logo";
+import { ThemeToggle, toggleTheme } from "./ThemeToggle";
+import { Link } from "./ui/link";
+
+export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () => void; children?: React.ReactNode; bare?: boolean }) {
+  const { path } = useLocation();
+  const [open, setOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const close = (e: MouseEvent) => { if (!menu.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, []);
+  const nav = [
+    { to: "/", label: "Suche", icon: Search, active: path === "/" },
+    { to: "/quellen", label: "Quellen", icon: RefreshCw, active: path === "/quellen" },
+  ];
+  return (
+    <header className={cn("sticky top-0 z-30", bare ? "" : "border-b border-zinc-200/70 bg-white/85 backdrop-blur-xl dark:border-zinc-800/70 dark:bg-zinc-950/80")}>
+      <div className="mx-auto flex h-16 max-w-6xl items-center gap-3 px-4 sm:gap-5 sm:px-6">
+        {!bare && <Link to="/" aria-label="Startseite" className="shrink-0"><Logo size="sm" /></Link>}
+        <div className="min-w-0 flex-1">{children}</div>
+        <nav className="hidden items-center gap-1 sm:flex">
+          {nav.map((n) => (
+            <Link key={n.to} to={n.to}
+              className={cn("rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
+                n.active ? "bg-zinc-100 text-zinc-900 dark:bg-zinc-800 dark:text-white" : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white")}>
+              {n.label}
+            </Link>
+          ))}
+        </nav>
+        <ThemeToggle className={bare ? "" : "hidden sm:inline-flex"} />
+        <div className="relative shrink-0" ref={menu}>
+          <button onClick={() => setOpen(!open)} aria-label="Konto"
+            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-gradient-to-br from-accent-500 to-violet-500 text-sm font-semibold uppercase text-white ring-2 ring-white dark:ring-zinc-950">
+            {(me.name || me.email)[0]}
+          </button>
+          {open && (
+            <div className="absolute right-0 mt-2 w-64 animate-fade-in rounded-2xl border border-zinc-200 bg-white p-1.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="px-3 py-2.5">
+                <div className="truncate text-sm font-medium capitalize">{me.name}</div>
+                <div className="truncate text-xs text-zinc-500">{me.email}</div>
+              </div>
+              <div className="my-1 h-px bg-zinc-100 dark:bg-zinc-800" />
+              {nav.map((n) => (
+                <Link key={n.to} to={n.to} onClickCapture={() => setOpen(false)}
+                  className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-50 sm:hidden dark:text-zinc-300 dark:hover:bg-zinc-800">
+                  <n.icon className="h-4 w-4" /> {n.label}
+                </Link>
+              ))}
+              <button onClick={() => { toggleTheme(); setOpen(false); }}
+                className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-50 sm:hidden dark:text-zinc-300 dark:hover:bg-zinc-800">
+                <Moon className="h-4 w-4" /> Hell / Dunkel
+              </button>
+              <button onClick={onLogout}
+                className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-50 dark:text-zinc-300 dark:hover:bg-zinc-800">
+                <LogOut className="h-4 w-4" /> Abmelden
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}

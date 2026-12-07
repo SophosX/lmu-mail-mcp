@@ -30,19 +30,32 @@ def _excerpt(chunk: str, query: str, n: int = 260) -> str:
 
 
 def passage(chunk: str, query: str, n: int = 700) -> str:
-    """Laengerer Ausschnitt fuer den Kasten 'Bester Abschnitt' (Satzgrenzen, Fundstelle mittig)."""
+    """Laengerer Ausschnitt fuer den Kasten 'Bester Abschnitt': beginnt an Satz-/Zeilenanfang, Fundstelle vorne."""
     body = chunk.split("\n", 1)[1] if "\n" in chunk else chunk
-    body = re.sub(r"[ \t]+", " ", body).strip()
+    body = re.sub(r"[ \t]+", " ", body)
+    body = re.sub(r"\n\s*\n+", "\n", body).strip()
+    if body[:1].islower():           # Abschnitte ueberlappen und beginnen oft mitten im Satz/Wort
+        cut = min([i for i in (body.find(". ", 0, 250), body.find("\n", 0, 250)) if i >= 0] or [-1])
+        if cut >= 0:
+            body = body[cut + 1:].lstrip(". ").lstrip()
     if len(body) <= n:
         return body
     words = [w for w in re.findall(r"\w{4,}", query.lower())]
     pos = min([i for i in (body.lower().find(w[:6]) for w in words) if i >= 0] or [0])
-    s = max(0, pos - n // 3)
-    cut = body.rfind(". ", 0, s)
-    s = cut + 2 if cut >= 0 and s - cut < 200 else s
+    s = max(0, pos - n // 4)
+    if s > 0:
+        # Satzende = ". " nicht nach Ziffer/Abkuerzung (z. B. "9. Dezember", "z. B.") oder Zeilenumbruch
+        ends = [m.end() for m in re.finditer(r"(?<![0-9])(?<!\b[a-zA-Z])\. (?=[A-ZÄÖÜ„\"(-])|\n", body[:s])]
+        back = ends[-1] if ends else -1
+        if back >= 0 and s - back < 300:
+            s = back
+        else:
+            sp = body.find(" ", s)
+            s = sp + 1 if 0 <= sp - s < 40 else s
     e = min(len(body), s + n)
-    dot = body.find(". ", e - 120, e + 120)
-    e = dot + 1 if dot >= 0 else e
+    if e < len(body):
+        dot = max(body.rfind(". ", s + n // 2, e + 100), body.rfind("\n", s + n // 2, e + 100))
+        e = dot + 1 if dot > 0 else e
     return ("… " if s else "") + body[s:e].strip() + (" …" if e < len(body) else "")
 
 

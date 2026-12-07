@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -95,6 +96,7 @@ class WebApi:
             ("/api/web/me", ["GET"], self._wrap(self.me)),
             ("/api/web/search", ["GET"], self._wrap(self.search)),
             ("/api/web/doc", ["GET"], self._wrap(self.doc)),
+            ("/api/web/mail", ["GET"], self._wrap(self.mail)),
             ("/api/web/sync", ["GET"], self._wrap(self.sync)),
             ("/api/web/sync/refresh", ["POST"], self._wrap(self.refresh)),
             ("/api/web/telegram/link", ["POST"], self._wrap(self.telegram_link)),
@@ -149,6 +151,19 @@ class WebApi:
                 if s in ("wissen", "telegram", "mail")}
         limit = max(1, min(int(request.query_params.get("limit") or 10), 25))
         out = await self.app.bundle_search(g, ctx, "Web (studi)", q, srcs, limit, best_passage=True)
+        # Begriffe zum Markieren = was die Suche tatsaechlich verwendet (Stamm, Synonyme)
+        from .wissen import query_groups
+        out["terms"] = sorted({re.sub(r'["*]', "", a).strip() for grp in query_groups(q) for a in grp} - {""},
+                              key=len, reverse=True)[:24]
+        if any(h.get("scope", "").startswith("moodle:") for h in out.get("wissen", [])):
+            try:   # "aus deinem Kurs" vs. "geteilt (offener Kurs)"
+                own = {f"moodle:{c['course_id']}" for c in
+                       await anyio.to_thread.run_sync(lambda: self.app._user_courses(ctx))}
+            except Exception:  # noqa: BLE001
+                own = set()
+            for h in out["wissen"]:
+                if h.get("scope", "").startswith("moodle:"):
+                    h["shared"] = h["scope"] not in own
         return self._json(out)
 
     async def doc(self, request: Request) -> Response:
@@ -163,6 +178,24 @@ class WebApi:
             raise ApiError(403, str(ex))
         self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="web_doc", detail={"url": url[:100]})
         return self._json(res)
+
+    async def mail(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        folder = request.query_params.get("folder") or "INBOX"
+        try:
+            uid = int(request.query_params.get("uid") or "")
+        except ValueError:
+            raise ApiError(400, "Ungueltige Mail-Nummer.")
+        acct = self.app._acct_for(g, ctx)
+        from . import mailbox as mb
+        try:
+            msg = await anyio.to_thread.run_sync(lambda: self.app._imap(
+                acct, lambda c: mb.read_message(c, folder, uid, False, 60000, False)))
+        except Exception as ex:  # noqa: BLE001
+            raise ApiError(404, f"Mail nicht lesbar ({str(ex)[:80]}).")
+        self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="web_mail",
+                         detail={"folder": folder, "uid": uid})
+        return self._json(msg)
 
     # ------------------------------------------------------------------ Sync-Uebersicht
     def _sync_status(self, g, ctx: GrantCtx) -> dict:
@@ -188,16 +221,8 @@ class WebApi:
                      "calendar_last_fetch": _fmt_ts(cal["last_fetch"]) if cal else None,
                      "vpn_valid_until": _fmt_ts(vpn_exp)[:10] if vpn_exp else None}
         # Moodle
-        try:
-            courses = app._user_courses(ctx)
-            own = {f"moodle:{c['course_id']}" for c in courses}
-            indexed = [c for c in courses if runs.get(f"moodle:{c['course_id']}", {}).get("finished")]
-            shared = [s for s in app._wissen_scopes(ctx, [], kick=False) if s.startswith("moodle:") and s not in own]
-            last = max((runs.get(f"moodle:{c['course_id']}", {}).get("finished") or 0 for c in courses), default=0)
-            out["moodle"] = {"state": "ok", "courses": len(courses), "indexed": len(indexed),
-                             "shared_open_courses": len(shared), "last_update": _fmt_ts(last)}
-        except Exception as ex:  # noqa: BLE001
-            out["moodle"] = {"state": "fehler", "detail": str(ex)[:120]}
+        out["moodle"] = self._moodle_status(ctx, runs) if self.cfg.enable_moodle else \
+            {"state": "aus", "detail": "Moodle ist auf diesem Server deaktiviert."}
         # Telegram
         tg = {"state": "nicht verbunden"}
         if self.cfg.enable_telegram and app.tg.available():
@@ -214,6 +239,19 @@ class WebApi:
                             "subjects": len(subs)}
         out["mail"] = {"state": "ok", "address": g.email}
         return out
+
+    def _moodle_status(self, ctx: GrantCtx, runs: dict) -> dict:
+        app = self.app
+        try:
+            courses = app._user_courses(ctx)
+        except Exception as ex:  # noqa: BLE001
+            return {"state": "fehler", "detail": str(ex)[:120]}
+        own = {f"moodle:{c['course_id']}" for c in courses}
+        indexed = [c for c in courses if runs.get(f"moodle:{c['course_id']}", {}).get("finished")]
+        shared = [x for x in app._wissen_scopes(ctx, [], kick=False) if x.startswith("moodle:") and x not in own]
+        last = max((runs.get(f"moodle:{c['course_id']}", {}).get("finished") or 0 for c in courses), default=0)
+        return {"state": "ok", "courses": len(courses), "indexed": len(indexed),
+                "shared_open_courses": len(shared), "last_update": _fmt_ts(last)}
 
     async def sync(self, request: Request) -> Response:
         g, ctx = self._session(request)
