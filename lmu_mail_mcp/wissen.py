@@ -132,16 +132,15 @@ class WissenDB:
         scopes = [x for x in scopes if x.startswith("altfragen:")]
         if not scopes:
             return []
-        words = [w for w in re.findall(r"[\w\-]+", query.lower()) if len(w) > 1][:12]
+        groups = query_groups(query)
         sql_base = ("SELECT d.url, d.title, d.text, d.lastmod, d.scope, bm25(docs_fts, 3.0, 1.0) AS score FROM docs_fts "
                     "JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH ? AND d.scope IN (%s)"
                     % ",".join("?" * len(scopes)))
         out: list[dict] = []
         for mode in ("and", "or"):
-            if not words:
+            if not groups:
                 break
-            terms = [f'"{w}"*' if len(w) >= 4 else f'"{w}"' for w in words]
-            args: list = [(" AND " if mode == "and" else " OR ").join(terms), *scopes]
+            args: list = [fts_query(groups, mode), *scopes]
             sql = sql_base
             if subject:
                 sql += " AND json_extract(d.lastmod, '$.subject') LIKE ?"
@@ -153,7 +152,7 @@ class WissenDB:
                     out = [dict(r) for r in self.db.execute(sql, args)]
                 except sqlite3.OperationalError:
                     out = []
-            if out or len(words) == 1:
+            if out or len(groups) == 1:
                 break
         return out
 
@@ -181,18 +180,17 @@ class WissenDB:
         scopes = list(scopes)
         if not scopes:
             return []
-        words = [w for w in re.findall(r"[\w\-]+", query.lower()) if len(w) > 1][:12]
-        if not words:
+        groups = query_groups(query)
+        if not groups:
             return []
         out: list[dict] = []
-        for mode in ("and", "or"):
-            terms = [f'"{w}"*' if len(w) >= 4 else f'"{w}"' for w in words]
-            match = (" AND " if mode == "and" else " OR ").join(terms)
+        seen: set[str] = set()
+        for mode in (("and", "or") if len(groups) > 1 else ("and",)):
             sql = ("SELECT d.url, d.title, d.scope, d.source, d.kind, d.fetched, d.modified, "
                    "snippet(docs_fts, 1, '«', '»', ' … ', 28) AS snip, bm25(docs_fts, 8.0, 1.0) AS score "
                    "FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH ? AND d.scope IN (%s)"
                    % ",".join("?" * len(scopes)))
-            args: list = [match, *scopes]
+            args: list = [fts_query(groups, mode), *scopes]
             if source:
                 sql += " AND d.source = ?"
                 args.append(source)
@@ -200,13 +198,76 @@ class WissenDB:
             args.append(limit)
             with self._lock:
                 try:
-                    out = [dict(r) for r in self.db.execute(sql, args)]
+                    rows = [dict(r) for r in self.db.execute(sql, args)]
                 except sqlite3.OperationalError as ex:
                     log.warning("FTS-Fehler: %s", ex)
-                    out = []
-            if out or len(words) == 1:
+                    rows = []
+            for r in rows:
+                if r["url"] not in seen and len(out) < limit:
+                    seen.add(r["url"])
+                    out.append(r)
+            if len(out) >= min(limit, 3):
                 break
         return out
+
+
+# --------------------------------------------------------------------------- Anfrage-Aufbereitung (natuerliche Fragen)
+STOPWORDS = set("""a ab aber alle allem allen aller als also am an auch auf aus bei beim bin bis bist bitte da dabei damit
+dann darf das dass dein deine dem den denn der des dich die dies diese diesem diesen dieser dieses dir doch dort du
+durch duerfen dürfen eigentlich ein eine einem einen einer eines er es etwas euch euer fuer für ganz gar genau gerne
+gibt gibts hab habe haben hat hatte haette hätte her hier hin ich ihr ihre im immer in ins ist ja jede jedem jeden jeder
+jetzt kann kannst kein keine koennen können koennte könnte man mal mehr mein meine meinem meinen meiner mich mir mit
+moechte möchte muss musst muessen müssen nach nicht noch nun nur ob oder ohne schon sehr sein seine sich sie sind so
+soll sollte ueber über um und uns unser unter viel viele vielen vom von vor war was weil welche welchem welchen welcher
+welches wenn wer werde werden wie wieder will wir wird wo wohin woher worden wurde wuerde würde zu zum zur zwischen wann
+bekomme bekommen kriege krieg finde gilt gelten mache machen wurden worauf womit wofuer wofür lmu muenchen münchen
+the a an of to in for is are what how when where who can i do""".split())
+
+SYNONYMS = [
+    (("pj", "praktisch", "tertial"), ["pj", "\"praktisches jahr\"", "\"praktischen jahr\"", "tertial*"]),
+    (("m1", "physikum"), ["m1", "physikum", "\"ersten abschnitt\"", "\"erster abschnitt\""]),
+    (("m2",), ["m2", "\"zweiten abschnitt\"", "\"zweiter abschnitt\""]),
+    (("m3",), ["m3", "\"dritten abschnitt\"", "\"dritter abschnitt\""]),
+    (("examen", "staatsexamen"), ["examen", "staatsexamen", "\"aerztlichen pruefung\"", "\"ärztlichen prüfung\""]),
+    (("fehltag", "fehlzeit"), ["fehltag*", "fehlzeit*"]),
+    (("anmeld", "melden"), ["anmeld*", "antrag*", "zulassung*", "meldefrist*"]),
+    (("anerkann", "anerkenn", "anrechn"), ["anerkenn*", "anerkannt*", "anrechn*"]),
+    (("ansprechp", "kontakt", "zustaendig", "zuständig"), ["ansprechp*", "kontakt*", "zustaendig*", "zuständig*"]),
+    (("ausland",), ["ausland*", "erasmus", "exchange", "lmuexchange"]),
+    (("beantrag", "antrag"), ["antrag*", "beantrag*"]),
+    (("frist", "deadline", "stichtag"), ["frist*", "termin*", "stichtag*", "deadline"]),
+    (("kosten", "gebuehr", "gebühr"), ["kosten", "gebuehr*", "gebühr*"]),
+    (("bescheinig", "nachweis"), ["bescheinig*", "nachweis*"]),
+    (("approbation",), ["approbation*"]),
+]
+_SUFFIX = re.compile(r"(ungen|ung|en|er|es|e|n|s|t)$")
+
+
+def query_groups(text: str) -> list[list[str]]:
+    """Natuerliche Frage -> Begriffsgruppen (je Gruppe ODER, Gruppen untereinander UND)."""
+    words = [w for w in re.findall(r"[\wäöüÄÖÜß\-]+", text.lower()) if len(w) > 1 and w not in STOPWORDS][:10]
+    groups, seen = [], set()
+    for w in words:
+        syn = next((alts for keys, alts in SYNONYMS if any(w.startswith(k) for k in keys)), None)
+        if syn:
+            key = tuple(syn)
+            if key in seen:
+                continue
+            seen.add(key)
+            groups.append(list(syn))
+            continue
+        w = w.strip("-")
+        if not w or w in seen:
+            continue
+        seen.add(w)
+        stem = _SUFFIX.sub("", w) if len(w) >= 6 else w
+        groups.append([f'"{stem}"*' if len(stem) >= 4 else f'"{w}"'])
+    return groups
+
+
+def fts_query(groups: list[list[str]], mode: str) -> str:
+    parts = ["(" + " OR ".join(g) + ")" if len(g) > 1 else g[0] for g in groups]
+    return (" AND " if mode == "and" else " OR ").join(parts)
 
 
 # --------------------------------------------------------------------------- Extraktion
@@ -371,6 +432,8 @@ def crawl_source(db: WissenDB, src: dict, fetcher: PublicFetcher, *, max_seconds
             errors += 1
             log_fn(f"  Fehler beim Auslesen {url}: {type(ex).__name__}")
             continue
+        if any(d.lower() in title.lower() for d in src.get("deny_title", [])):
+            text = ""   # fachfremde Seite (z. B. Approbation Apotheker) - nicht aufnehmen, Links aber folgen
         if len(text) >= 40:
             changed += db.upsert(url=final, scope="public", source=sid, title=title, text=text, kind=kind,
                                  etag=etag, lastmod=lastmod)
