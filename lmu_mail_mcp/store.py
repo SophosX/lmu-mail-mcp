@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS calendars (
     grant_id TEXT PRIMARY KEY, enc_vpn BLOB, vpn_expires REAL, enc_feed BLOB,
     status TEXT, detail TEXT, last_fetch REAL, events INTEGER, updated REAL);
 CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, student_id TEXT, updated REAL);
+CREATE TABLE IF NOT EXISTS secrets (
+    grant_id TEXT NOT NULL, name TEXT NOT NULL, blob BLOB NOT NULL, updated REAL NOT NULL,
+    PRIMARY KEY (grant_id, name));
 """
 
 
@@ -162,6 +165,7 @@ class Store:
         with self._lock:
             self._db.execute("DELETE FROM tokens WHERE grant_id=?", (grant_id,))
             self._db.execute("DELETE FROM calendars WHERE grant_id=?", (grant_id,))
+            self._db.execute("DELETE FROM secrets WHERE grant_id=?", (grant_id,))
             self._db.execute("DELETE FROM grants WHERE id=?", (grant_id,))
 
     def delete_user(self, email: str) -> int:
@@ -235,6 +239,14 @@ class Store:
                 meta = json.loads(r["meta"] or "{}")
                 meta["scopes"] = scopes
                 self._db.execute("UPDATE tokens SET meta=? WHERE hash=?", (json.dumps(meta), r["hash"]))
+
+    # -- Weitere verschluesselte Geheimnisse einer Verbindung (z. B. Moodle-Token) --
+    def get_secret(self, grant_id: str, name: str) -> bytes | None:
+        r = self._one("SELECT blob FROM secrets WHERE grant_id=? AND name=?", (grant_id, name))
+        return r["blob"] if r else None
+
+    def set_secret(self, grant_id: str, name: str, blob: bytes) -> None:
+        self._x("INSERT OR REPLACE INTO secrets VALUES (?,?,?,?)", (grant_id, name, blob, time.time()))
 
     # -- Profil (Matrikelnummer fuer gefilterte Ergebnislisten) ---------------
     def get_student_id(self, email: str) -> str | None:
@@ -319,6 +331,7 @@ class Store:
             )
             self._db.execute("DELETE FROM grants WHERE expires IS NOT NULL AND expires<?", (now,))
             self._db.execute("DELETE FROM calendars WHERE grant_id NOT IN (SELECT id FROM grants)")
+            self._db.execute("DELETE FROM secrets WHERE grant_id NOT IN (SELECT id FROM grants)")
             # Registrierte, aber nie genutzte OAuth-Clients nach 7 Tagen entfernen
             self._db.execute(
                 "DELETE FROM clients WHERE created<? AND client_id NOT IN "

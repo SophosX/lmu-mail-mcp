@@ -419,6 +419,12 @@ Angaben (z. B. Notenschluessel), nie die Ergebnisse anderer Studierender. Dafuer
 E-Mail-Adresse gespeichert. Die OC-Sitzung wird bis zu 20 Minuten im Arbeitsspeicher gehalten. Kurse bucht oder
 storniert der Dienst nur mit dem gesonderten Recht <b>oc:book</b> und erst nach einer Vorschau und deiner Bestaetigung
 im Assistenten; hoechstens {self.cfg.oc_bookings_per_day} Buchungen pro Tag.</p>
+<h2>Med.Moodle</h2>
+<p>Auf Anfrage deines Assistenten liest der Dienst Med.Moodle (Kurse, Materialien, Foren, Aufgaben, Bewertungen,
+Termine). Dazu meldet er sich mit deinen LMU-Zugangsdaten so an wie die offizielle Moodle-App und erhaelt ein
+App-Token, das wie dein Passwort verschluesselt gespeichert wird. Du siehst und widerrufst es in Med.Moodle unter
+Profil &rarr; Sicherheitsschluessel. Der Dienst nutzt nur Lesefunktionen; Teilnehmerlisten anderer Personen ruft er
+nicht ab.</p>
 <h2>Welche Daten gespeichert werden</h2><ul>
 <li><b>Zugangsdaten:</b> E-Mail-Adresse, Benutzername und Passwort (bei Nutzung des Stundenplans zusaetzlich
 VPN-Konfiguration und iCal-Link). Das Passwort wird mit AES-256-GCM

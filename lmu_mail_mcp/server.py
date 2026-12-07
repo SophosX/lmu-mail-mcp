@@ -25,6 +25,7 @@ import datetime as dt
 from . import kalender as kal
 from . import mailbox as mb
 from . import mwn
+from . import moodle as mdl
 from . import oc as ocm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
@@ -56,6 +57,10 @@ oc_read_resource, oc_exam_results (own grades; needs Matrikelnummer once), oc_re
 Booking: oc_book_course / oc_cancel_booking need the permission oc:book and MUST be previewed (confirm=false) and
 explicitly confirmed by the user before calling with confirm=true. Other students' rows in result lists are never
 returned.
+
+MED.MOODLE (read-only): moodle_list_courses -> moodle_course_contents -> moodle_read_file; moodle_forum_discussions /
+moodle_discussion_posts (announcements), moodle_assignments, moodle_grades, moodle_upcoming; moodle_call for other
+read-only web service functions.
 """
 
 RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -74,6 +79,7 @@ FolderArg = Annotated[str, Field(description="Folder name as returned by list_fo
 UidArg = Annotated[int, Field(description="Message UID within the folder (from list_messages/search_messages)")]
 UidsArg = Annotated[list[int], Field(description="List of message UIDs within the folder", min_length=1,
                                      max_length=500)]
+MoodleCourseArg = Annotated[int, Field(ge=1, description="Moodle course_id from moodle_list_courses")]
 CourseArg = Annotated[int, Field(ge=1, description="OC course id (course_id from the OC tools)")]
 SemesterArg = Annotated[str | None, Field(description="Semester label as in the OC, e.g. 'WiSe 26/27' or 'SoSe 27'")]
 StudentIdArg = Annotated[str | None, Field(description="Student ID number (Matrikelnummer); only needed once, it is "
@@ -92,12 +98,13 @@ class App:
         self.access = MwnAccess(self.store, profile_id=cfg.eduvpn_profile, max_parallel=cfg.calendar_max_parallel)
         self.calendar = kal.CalendarService(self.store, self.access, cache_minutes=cfg.calendar_cache_minutes)
         self.oc = ocm.OcService(self.store, self.access)
+        self.moodle = mdl.MoodleService(self.store, cfg.moodle_url)
         self.mcp = MCPServer(
             name="lmu-mail",
             title="LMU Mail",
             description="Read, search, organize and send emails of an LMU Munich mailbox (campus.lmu.de) and read the "
                         "timetable, courses, files, own exam results and course booking in the medical faculty's campus "
-                        "portal (OC).",
+                        "portal (OC), and Med.Moodle content (read-only).",
             instructions=INSTRUCTIONS,
             website_url=cfg.public_url,
             version="1.0.0",
@@ -222,6 +229,14 @@ class App:
         detail = {"course_id": course_id, "confirm": confirm}
         return await self._mwn_call(action if confirm else action + "_preview", SCOPE_OC_BOOK, detail, fn,
                                     ocm.UNTRUSTED_NOTICE)
+
+    def _moodle_enabled(self) -> None:
+        if not self.cfg.enable_moodle:
+            raise ToolError("Der Moodle-Zugriff ist auf diesem Server deaktiviert.")
+
+    async def _moodle(self, action: str, detail: dict, fn: Callable[[GrantCtx], Any]) -> Any:
+        self._moodle_enabled()
+        return await self._mwn_call(action, SCOPE_READ, detail, fn, mdl.UNTRUSTED_NOTICE)
 
     def _oc_enabled(self) -> None:
         if not self.cfg.enable_oc:
@@ -735,6 +750,96 @@ class App:
             self._oc_enabled()
             return await self._mwn_call("oc_read_page", SCOPE_READ, {"path": path[:80]},
                                         lambda ctx: self.oc.page(ctx, path, max_chars), ocm.UNTRUSTED_NOTICE)
+
+        # -------------------------------------------------- Med.Moodle (nur lesend)
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_list_courses(
+            query: Annotated[str | None, Field(description="Words that must appear in the course name")] = None,
+        ) -> Any:
+            """List the user's courses in Med.Moodle (LMU medical faculty e-learning), most recently accessed
+            first, with course_id. First use sets up access automatically (~10 s)."""
+            return await self._moodle("moodle_list_courses", {}, lambda ctx: self.moodle.courses(ctx, query))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_course_contents(
+            course_id: MoodleCourseArg,
+            section: Annotated[str | None, Field(description="Only sections whose name contains this text (or "
+                                                            "section number)")] = None,
+            include_descriptions: Annotated[bool, Field(description="Include section/activity texts")] = False,
+        ) -> Any:
+            """Sections and activities of a Med.Moodle course: files (with file_url), pages, forums, assignments,
+            quizzes, links. Read files and pages with moodle_read_file(file_url)."""
+            return await self._moodle("moodle_course_contents", {"course_id": course_id},
+                                      lambda ctx: self.moodle.contents(ctx, course_id, section, include_descriptions))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_read_file(
+            file_url: Annotated[str, Field(description="file_url from moodle_course_contents or forum attachments")],
+            search: Annotated[str | None, Field(description="Only return lines containing all these words")] = None,
+            student_id: StudentIdArg = None,
+            max_chars: Annotated[int, Field(ge=500, le=200000)] = 40000,
+        ) -> Any:
+            """Read a Med.Moodle file or page as text (PDF, Word, PowerPoint, HTML pages, text). Lists with other
+            students' ID numbers are filtered to the user's own row."""
+            def fn(ctx):
+                return self.moodle.read_file(ctx, file_url, self._student_id(ctx, student_id), search, max_chars)
+            return await self._moodle("moodle_read_file", {"file": file_url.rsplit("/", 1)[-1][:60]}, fn)
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_forum_discussions(
+            course_id: Annotated[int | None, Field(description="List discussions of all forums of this course "
+                                                              "(e.g. announcements)")] = None,
+            forum_id: Annotated[int | None, Field(description="Or only this forum")] = None,
+            limit: Annotated[int, Field(ge=1, le=100)] = 20,
+        ) -> Any:
+            """Recent discussions/announcements in Med.Moodle forums with the first post's text. Full threads:
+            moodle_discussion_posts(discussion_id)."""
+            return await self._moodle("moodle_forum_discussions", {"course_id": course_id, "forum_id": forum_id},
+                                      lambda ctx: self.moodle.forum_discussions(ctx, course_id, forum_id, limit))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_discussion_posts(discussion_id: Annotated[int, Field(ge=1)]) -> Any:
+            """All posts of a Med.Moodle forum discussion (author, time, text, attachments)."""
+            return await self._moodle("moodle_discussion_posts", {"discussion_id": discussion_id},
+                                      lambda ctx: self.moodle.discussion_posts(ctx, discussion_id))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_assignments(
+            course_id: Annotated[int | None, Field(description="Only this course (default: all courses)")] = None,
+            with_status: Annotated[bool, Field(description="Also fetch own submission status and grade "
+                                                           "(slower)")] = False,
+        ) -> Any:
+            """Assignments in Med.Moodle with due/cut-off dates, sorted by due date; optionally own submission
+            status and grade."""
+            return await self._moodle("moodle_assignments", {"course_id": course_id},
+                                      lambda ctx: self.moodle.assignments(ctx, course_id, with_status))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_grades(
+            course_id: Annotated[int | None, Field(description="Grade items of this course; default: overview of "
+                                                              "all courses")] = None,
+        ) -> Any:
+            """The user's own grades in Med.Moodle: overview per course, or all grade items of one course."""
+            return await self._moodle("moodle_grades", {"course_id": course_id},
+                                      lambda ctx: self.moodle.grades(ctx, course_id))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_upcoming(days: Annotated[int, Field(ge=1, le=180)] = 14) -> Any:
+            """Upcoming Med.Moodle deadlines and events (assignments, quizzes, ...) in the next N days."""
+            return await self._moodle("moodle_upcoming", {"days": days}, lambda ctx: self.moodle.upcoming(ctx, days))
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_call(
+            function: Annotated[str, Field(description="A read-only Moodle web service function, e.g. "
+                                                       "'mod_page_get_pages_by_courses', 'mod_quiz_get_quizzes_by_courses',"
+                                                       " 'core_course_get_course_module'")],
+            params: Annotated[dict | None, Field(description="Parameters as JSON object, e.g. "
+                                                             "{\"courseids\": [123]}")] = None,
+        ) -> Any:
+            """Advanced: call any read-only Med.Moodle web service function (names containing _get_ or _search_)
+            for data the other moodle_ tools do not cover. Functions listing other people are blocked."""
+            return await self._moodle("moodle_call", {"function": function[:60]},
+                                      lambda ctx: self.moodle.generic(ctx, function, params or {}))
 
         @mcp.tool(annotations=SEND, structured_output=False)
         async def oc_book_course(

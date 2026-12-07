@@ -100,6 +100,29 @@ def test_feed_url_guard():
         assert not k.FEED_RE.match(bad), bad
 
 
+def test_moodle_flatten_and_guards():
+    from lmu_mail_mcp import moodle as m
+    assert m._flatten({"courseids": [5, 6], "options": [{"name": "x", "value": True}], "skip": None}) == {
+        "courseids[0]": 5, "courseids[1]": 6, "options[0][name]": "x", "options[0][value]": 1}
+    assert m.READ_FN_RE.match("mod_quiz_get_quizzes_by_courses") and not m.BLOCKED_FN_RE.search("mod_quiz_get_quizzes_by_courses")
+    for bad in ("core_enrol_get_enrolled_users", "core_user_get_users_by_field", "mod_assign_get_submissions"):
+        assert m.BLOCKED_FN_RE.search(bad), bad
+    assert not m.READ_FN_RE.match("mod_forum_add_discussion")
+
+
+def test_student_filter():
+    from lmu_mail_mcp.oc import filter_student_rows, OcError
+    rows = "\n".join(f"1234567{i} {20 + i} {i % 5 + 1}" for i in range(9))
+    text = "Ergebnisse X\nMatrikelnummer Punkte Note\n" + rows + "\n12594805 20 5 4 24 60% 25"
+    out, info = filter_student_rows(text, "12594805")
+    assert "12345670" not in out and ">>> 12594805 20 5" in out and info["other_students_removed"] == 9
+    try:
+        filter_student_rows(text, None)
+        raise AssertionError("ohne Matrikelnummer haette gefiltert werden muessen")
+    except OcError:
+        pass
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in list(globals().items()):

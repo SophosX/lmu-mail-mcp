@@ -21,7 +21,8 @@ SCOPE_OC_BOOK = "oc:book"
 ALL_SCOPES = [SCOPE_READ, SCOPE_ORGANIZE, SCOPE_SEND, SCOPE_OC_BOOK]
 SCOPE_LABELS = {
     SCOPE_READ: "E-Mails und Ordner lesen und durchsuchen; im OC der Medizin Stundenplan, Kurse, Unterlagen und "
-                "eigene Noten lesen (ueber dein LRZ-VPN, das der Dienst dafuer mit deinen Zugangsdaten einrichtet)",
+                "eigene Noten lesen (ueber dein LRZ-VPN, das der Dienst dafuer mit deinen Zugangsdaten einrichtet); Med.Moodle "
+                "lesen (Kurse, Materialien, Foren, Aufgaben, Bewertungen)",
     SCOPE_ORGANIZE: "E-Mails markieren, verschieben, in den Papierkorb legen, Ordner anlegen, Entwuerfe speichern",
     SCOPE_SEND: "E-Mails in deinem Namen versenden, beantworten und weiterleiten",
     SCOPE_OC_BOOK: "Im OC der Medizin Kurse in deinem Namen buchen und Buchungen stornieren (immer erst Vorschau)",
@@ -113,6 +114,9 @@ class Config:
     # Weiterer OC-Zugriff (Kurse, Unterlagen, Noten, Seiten; Buchen mit Recht oc:book)
     enable_oc: bool = True
     oc_bookings_per_day: int = 10
+    # Med.Moodle (nur lesend, Anmeldung wie die Moodle-App, kein VPN)
+    enable_moodle: bool = True
+    moodle_url: str = "https://www.med.moodle.elearning.lmu.de"
     limits: Limits = field(default_factory=Limits)
 
     @property

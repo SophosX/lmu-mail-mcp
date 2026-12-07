@@ -6,7 +6,7 @@ zusaetzlich ihren **Stundenplan aus dem OC** (Campusportal der Medizinischen Fak
 Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Streamable HTTP)
 
 ## Architektur
-- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 29 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
+- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 38 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
 - `oauth.py` – eigener OAuth-2.1-Autorisierungsserver (DCR, PKCE, Refresh-Rotation, Widerruf) + API-Schluessel
 - `web.py` – Anmeldeseite `/connect` (LMU-Login + Rechteauswahl), Portal `/konto`, `/datenschutz`, `/impressum`
 - `mailbox.py` – IMAP/SMTP (Studierende: studlmu.lrz.de / postout.lrz.de; Beschaeftigte: xmail.mwn.de, standardmaessig AUS)
@@ -44,6 +44,15 @@ Lesen (`mail:read`): `oc_list_my_courses` (/de/oc_event/course_list), `oc_list_b
 **Ergebnislisten mit Matrikelnummern werden gefiltert** (nur eigene Zeile + Kopf/Notenschluessel); Matrikelnummer
 in Tabelle `profiles` je E-Mail. Buchen/Stornieren (`oc:book`): POST `/de/event/book|unbook/ID` wie der Button im
 OC; immer Vorschau (confirm=false), max. `oc_bookings_per_day`; Kurse mit Zusatzformular nur im Browser.
+### Med.Moodle (`moodle.py`, nur lesend, kein VPN)
+Token wie die Moodle-App: `/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=X&urlscheme=moodlemobile`
+-> Shibboleth (lmuidp.lrz.de) -> Redirect `moodlemobile://token=base64(md5(wwwroot+passport):::token:::privat)`.
+Token verschluesselt in Tabelle `secrets` (name `moodle`), bei `invalidtoken` einmal neu. REST
+`/webservice/rest/server.php` (450 Funktionen). Tools: `moodle_list_courses`, `moodle_course_contents`,
+`moodle_read_file` (pluginfile -> webservice/pluginfile + token; gleicher Matrikel-Filter), `moodle_forum_discussions`,
+`moodle_discussion_posts`, `moodle_assignments`, `moodle_grades`, `moodle_upcoming` (limitnum max 50), `moodle_call`
+(nur `*_get_*`/`*_search_*`, Personenlisten gesperrt). Schalter `enable_moodle`, `moodle_url`.
+
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.
 
