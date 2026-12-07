@@ -86,11 +86,11 @@ class OcClient:
             self._login()
         return self.s.http.post(OC_BASE + path, data, headers=headers)
 
-    def download(self, path: str) -> tuple[str, str, bytes]:
+    def download(self, path: str, max_bytes: int = mwn.MAX_BODY) -> tuple[str, str, bytes]:
         if not self.s.logged_in:
             self._login()
         for attempt in (1, 2):
-            status, url, ctype, name, data = self.s.http.download(OC_BASE + path)
+            status, url, ctype, name, data = self.s.http.download(OC_BASE + path, max_bytes)
             if status == 200 and not (ctype == "text/html" and b"/sp/Login" in data[:20000]) and OC_HOST in url:
                 return ctype, name, data
             if attempt == 1:
@@ -351,6 +351,12 @@ class OcService:
             info["text"] = text[:max_chars]
             info["text_truncated"] = len(text) > max_chars
             return info
+        return self._run(ctx, fn)
+
+    def download_raw(self, ctx, resource_id: int, max_bytes: int) -> tuple[str, str, bytes]:
+        def fn(c: OcClient):
+            ctype, name, data = c.download(f"/oc_event/resource/download/{resource_id}", max_bytes)
+            return name or f"oc-ressource-{resource_id}", ctype, data
         return self._run(ctx, fn)
 
     def exam_results(self, ctx, student_id: str, query: str | None, max_files: int = 15) -> dict:

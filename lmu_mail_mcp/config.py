@@ -117,6 +117,10 @@ class Config:
     # Med.Moodle (nur lesend, Anmeldung wie die Moodle-App, kein VPN)
     enable_moodle: bool = True
     moodle_url: str = "https://www.med.moodle.elearning.lmu.de"
+    # Datei-Downloads (OC/Moodle): Link im Arbeitsspeicher, kurz gueltig
+    download_link_minutes: int = 30
+    download_max_mb: int = 60
+    download_inline_max_mb: int = 8
     limits: Limits = field(default_factory=Limits)
 
     @property

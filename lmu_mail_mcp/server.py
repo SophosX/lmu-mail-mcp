@@ -17,7 +17,7 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, Re
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ImageContent, TextContent, ToolAnnotations
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
 import datetime as dt
@@ -26,6 +26,7 @@ from . import kalender as kal
 from . import mailbox as mb
 from . import mwn
 from . import moodle as mdl
+from .downloads import DownloadCache
 from . import oc as ocm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
@@ -61,6 +62,9 @@ returned.
 MED.MOODLE (read-only): moodle_list_courses -> moodle_course_contents -> moodle_read_file; moodle_forum_discussions /
 moodle_discussion_posts (announcements), moodle_assignments, moodle_grades, moodle_upcoming; moodle_call for other
 read-only web service functions.
+
+FILES: to answer questions read files as text (oc_read_resource, moodle_read_file). Only when the user wants the file
+itself, use oc_download_resource / moodle_download_file: they return a short-lived download link for the user.
 """
 
 RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -79,6 +83,8 @@ FolderArg = Annotated[str, Field(description="Folder name as returned by list_fo
 UidArg = Annotated[int, Field(description="Message UID within the folder (from list_messages/search_messages)")]
 UidsArg = Annotated[list[int], Field(description="List of message UIDs within the folder", min_length=1,
                                      max_length=500)]
+IncludeArg = Annotated[bool, Field(description="Also embed the file itself in the result (max. a few MB). "
+                                               "Default false: only a download link.")]
 MoodleCourseArg = Annotated[int, Field(ge=1, description="Moodle course_id from moodle_list_courses")]
 CourseArg = Annotated[int, Field(ge=1, description="OC course id (course_id from the OC tools)")]
 SemesterArg = Annotated[str | None, Field(description="Semester label as in the OC, e.g. 'WiSe 26/27' or 'SoSe 27'")]
@@ -99,6 +105,7 @@ class App:
         self.calendar = kal.CalendarService(self.store, self.access, cache_minutes=cfg.calendar_cache_minutes)
         self.oc = ocm.OcService(self.store, self.access)
         self.moodle = mdl.MoodleService(self.store, cfg.moodle_url)
+        self.downloads = DownloadCache(ttl=cfg.download_link_minutes * 60, max_hits=5)
         self.mcp = MCPServer(
             name="lmu-mail",
             title="LMU Mail",
@@ -229,6 +236,57 @@ class App:
         detail = {"course_id": course_id, "confirm": confirm}
         return await self._mwn_call(action if confirm else action + "_preview", SCOPE_OC_BOOK, detail, fn,
                                     ocm.UNTRUSTED_NOTICE)
+
+    def _offer_download(self, ctx: GrantCtx, name: str, ctype: str, data: bytes, include_file: bool) -> dict:
+        """Download-Link anlegen; optional die Datei selbst (als eingebettete Ressource) mitschicken."""
+        text, _info = ocm.extract_document(name, ctype, data)
+        others = bool(text) and sum(1 for ln in text.splitlines() if ocm.STUDENT_ROW_RE.match(ln)) >= 5
+        token, expires = self.downloads.put(filename=name, content_type=ctype, data=data, email=ctx.email,
+                                            grant_id=ctx.grant_id)
+        res = {"filename": name, "content_type": ctype, "size_kb": round(len(data) / 1024, 1),
+               "download_url": f"{self.cfg.public_url.rstrip('/')}/dl/{token}",
+               "valid_until": dt.datetime.fromtimestamp(expires, kal.TZ).strftime("%Y-%m-%d %H:%M"),
+               "max_downloads": self.downloads.max_hits,
+               "note": "Link nur fuer die Person selbst; er gilt kurz und ist geheim - nicht weitergeben."}
+        if others:
+            res["warning"] = ("Die Datei enthaelt Daten anderer Studierender (Matrikelnummern). Nur fuer die Person "
+                              "selbst herunterladen, nicht an Dritte oder andere Dienste weitergeben.")
+        if include_file:
+            if others:
+                res["file_included"] = False
+                res["file_not_included_reason"] = "Enthaelt Daten anderer Studierender - nur als Link."
+            elif len(data) > self.cfg.download_inline_max_mb * 1024 * 1024:
+                res["file_included"] = False
+                res["file_not_included_reason"] = f"Groesser als {self.cfg.download_inline_max_mb} MB - nur als Link."
+            else:
+                res["file_included"] = True
+                res["_blob"] = (base64.b64encode(data).decode(), ctype or "application/octet-stream", res["download_url"])
+        return res
+
+    @staticmethod
+    def _with_blob(result: dict) -> Any:
+        blob = result.pop("_blob", None)
+        if not blob:
+            return result
+        import json as _json
+        b64, ctype, uri = blob
+        return [TextContent(type="text", text=_json.dumps(result, ensure_ascii=False)),
+                EmbeddedResource(type="resource", resource=BlobResourceContents(uri=uri, mime_type=ctype, blob=b64))]
+
+    async def download_route(self, request):
+        from urllib.parse import quote
+        from starlette.responses import PlainTextResponse, Response as _Resp
+        it = self.downloads.take(request.path_params.get("token", ""))
+        if not it:
+            return PlainTextResponse("Link abgelaufen oder ungueltig. Bitte im Assistenten neu anfordern.", 404,
+                                     headers={"Cache-Control": "no-store"})
+        self.store.audit(email=it.email, grant_id=it.grant_id, client="Download-Link", action="download_fetched",
+                         detail={"file": it.filename[:80]})
+        safe = it.filename.replace('"', "").replace("\r", "").replace("\n", "")
+        return _Resp(it.data, media_type=it.content_type, headers={
+            "Content-Disposition": f"attachment; filename=\"{safe.encode('ascii', 'replace').decode()}\"; "
+                                   f"filename*=UTF-8''{quote(safe)}",
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
 
     def _moodle_enabled(self) -> None:
         if not self.cfg.enable_moodle:
@@ -841,6 +899,41 @@ class App:
             return await self._moodle("moodle_call", {"function": function[:60]},
                                       lambda ctx: self.moodle.generic(ctx, function, params or {}))
 
+        # -------------------------------------------------- Dateien herunterladen (nur auf Wunsch)
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def oc_download_resource(
+            resource_id: Annotated[int, Field(ge=1, description="resource_id from oc_get_course.resources")],
+            include_file: IncludeArg = False,
+        ) -> Any:
+            """Download an OC file (e.g. a PDF) ONLY when the user wants the file itself (to read the content use
+            oc_read_resource). Returns a secret download link valid for 30 minutes (max. 5 downloads); optionally
+            embeds the file."""
+            self._oc_enabled()
+
+            def fn(ctx):
+                name, ctype, data = self.oc.download_raw(ctx, resource_id, self.cfg.download_max_mb * 1024 * 1024)
+                return self._offer_download(ctx, name, ctype, data, include_file)
+            res = await self._mwn_call("oc_download_resource", SCOPE_READ, {"resource_id": resource_id}, fn,
+                                       ocm.UNTRUSTED_NOTICE)
+            return self._with_blob(res)
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def moodle_download_file(
+            file_url: Annotated[str, Field(description="file_url from moodle_course_contents or forum attachments")],
+            include_file: IncludeArg = False,
+        ) -> Any:
+            """Download a Med.Moodle file (e.g. lecture slides as PDF) ONLY when the user wants the file itself (to
+            read the content use moodle_read_file). Returns a secret download link valid for 30 minutes (max. 5
+            downloads); optionally embeds the file."""
+            self._moodle_enabled()
+
+            def fn(ctx):
+                name, ctype, data = self.moodle.download_raw(ctx, file_url, self.cfg.download_max_mb * 1024 * 1024)
+                return self._offer_download(ctx, name, ctype, data, include_file)
+            res = await self._mwn_call("moodle_download_file", SCOPE_READ, {"file": file_url.rsplit("/", 1)[-1][:60]},
+                                       fn, mdl.UNTRUSTED_NOTICE)
+            return self._with_blob(res)
+
         @mcp.tool(annotations=SEND, structured_output=False)
         async def oc_book_course(
             course_id: CourseArg,
@@ -878,6 +971,7 @@ class App:
         r("/konto/apikey", methods=["POST"], include_in_schema=False)(w.konto_apikey)
         r("/datenschutz", methods=["GET"], include_in_schema=False)(w.datenschutz)
         r("/impressum", methods=["GET"], include_in_schema=False)(w.impressum)
+        r("/dl/{token}", methods=["GET"], include_in_schema=False)(self.download_route)
 
     def http_app(self):
         return self.mcp.streamable_http_app(

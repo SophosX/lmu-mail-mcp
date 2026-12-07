@@ -6,7 +6,7 @@ zusaetzlich ihren **Stundenplan aus dem OC** (Campusportal der Medizinischen Fak
 Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Streamable HTTP)
 
 ## Architektur
-- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 38 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
+- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 40 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
 - `oauth.py` – eigener OAuth-2.1-Autorisierungsserver (DCR, PKCE, Refresh-Rotation, Widerruf) + API-Schluessel
 - `web.py` – Anmeldeseite `/connect` (LMU-Login + Rechteauswahl), Portal `/konto`, `/datenschutz`, `/impressum`
 - `mailbox.py` – IMAP/SMTP (Studierende: studlmu.lrz.de / postout.lrz.de; Beschaeftigte: xmail.mwn.de, standardmaessig AUS)
@@ -52,6 +52,12 @@ Token verschluesselt in Tabelle `secrets` (name `moodle`), bei `invalidtoken` ei
 `moodle_read_file` (pluginfile -> webservice/pluginfile + token; gleicher Matrikel-Filter), `moodle_forum_discussions`,
 `moodle_discussion_posts`, `moodle_assignments`, `moodle_grades`, `moodle_upcoming` (limitnum max 50), `moodle_call`
 (nur `*_get_*`/`*_search_*`, Personenlisten gesperrt). Schalter `enable_moodle`, `moodle_url`.
+
+### Datei-Downloads (`downloads.py`)
+`oc_download_resource`, `moodle_download_file`: nur wenn der Nutzer die Datei selbst will (Lesen = *_read_*).
+Datei im RAM (max. 300 MB gesamt), Link `/dl/<token_urlsafe(32)>` 30 min / 5 Abrufe, Abruf wird protokolliert
+(`download_fetched`). `include_file=true` bettet bis `download_inline_max_mb` als EmbeddedResource ein - nicht bei
+Dateien mit Matrikelnummern-Listen (nur Link + Warnung). Max. Dateigroesse `download_max_mb`.
 
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.

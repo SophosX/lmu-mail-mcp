@@ -425,6 +425,11 @@ Termine). Dazu meldet er sich mit deinen LMU-Zugangsdaten so an wie die offiziel
 App-Token, das wie dein Passwort verschluesselt gespeichert wird. Du siehst und widerrufst es in Med.Moodle unter
 Profil &rarr; Sicherheitsschluessel. Der Dienst nutzt nur Lesefunktionen; Teilnehmerlisten anderer Personen ruft er
 nicht ab.</p>
+<h2>Datei-Downloads</h2>
+<p>Moechtest du eine Datei aus OC oder Med.Moodle selbst haben, laedt der Dienst sie auf Anfrage deines Assistenten
+und erzeugt einen geheimen Download-Link. Die Datei liegt nur im Arbeitsspeicher, der Link gilt
+{self.cfg.download_link_minutes} Minuten und hoechstens 5 Abrufe. Dateien mit Daten anderer Studierender werden nie
+direkt an den Assistenten uebergeben, nur als Link fuer dich.</p>
 <h2>Welche Daten gespeichert werden</h2><ul>
 <li><b>Zugangsdaten:</b> E-Mail-Adresse, Benutzername und Passwort (bei Nutzung des Stundenplans zusaetzlich
 VPN-Konfiguration und iCal-Link). Das Passwort wird mit AES-256-GCM

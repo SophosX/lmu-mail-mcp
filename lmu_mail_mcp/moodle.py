@@ -183,7 +183,8 @@ class MoodleService:
         return {"course_id": course_id, "sections": out,
                 "hint": "Dateien/Seiten lesen: moodle_read_file(file_url). Foren: moodle_forum_discussions."}
 
-    def read_file(self, ctx, file_url: str, student_id: str | None, search: str | None, max_chars: int) -> dict:
+    def download_raw(self, ctx, file_url: str, max_bytes: int = mwn.MAX_BODY) -> tuple[str, str, bytes]:
+        """Datei aus Med.Moodle laden -> (Dateiname, Content-Type, Bytes)."""
         u = urllib.parse.urlsplit(file_url)
         if u.scheme != "https" or u.hostname != self.host or "pluginfile.php/" not in u.path:
             raise MoodleError("Nur Datei-Links aus Med.Moodle (pluginfile.php) erlaubt - aus moodle_course_contents.")
@@ -193,10 +194,10 @@ class MoodleService:
         def fetch(tok):
             url = f"{self.base}{path}?" + urllib.parse.urlencode(q + [("token", tok)])
             req = urllib.request.Request(url, headers={"User-Agent": mwn.USER_AGENT})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                data = r.read(mwn.MAX_BODY + 1)
-                if len(data) > mwn.MAX_BODY:
-                    raise MoodleError("Datei zu gross.")
+            with urllib.request.urlopen(req, timeout=90) as r:
+                data = r.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise MoodleError(f"Datei zu gross (max. {max_bytes // (1024 * 1024)} MB).")
                 return r.headers.get_content_type() or "", data
         try:
             ctype, data = fetch(self._token(ctx))
@@ -204,9 +205,12 @@ class MoodleService:
                 ctype, data = fetch(self._token(ctx, renew=True))
         except urllib.error.HTTPError as ex:
             raise MoodleError(f"Datei nicht abrufbar (HTTP {ex.code}).")
-        name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
         if ctype == "application/json" and data[:1] == b"{" and b"exception" in data[:300]:
             raise MoodleError("Moodle verweigert den Dateizugriff: " + json.loads(data).get("message", "")[:150])
+        return urllib.parse.unquote(path.rsplit("/", 1)[-1]), ctype, data
+
+    def read_file(self, ctx, file_url: str, student_id: str | None, search: str | None, max_chars: int) -> dict:
+        name, ctype, data = self.download_raw(ctx, file_url)
         text, info = extract_document(name, ctype, data)
         if text is None:
             return info
