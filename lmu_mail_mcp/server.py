@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import logging
 import re
 import threading
@@ -72,6 +73,8 @@ KNOWLEDGE: for any question about studying medicine at LMU (regulations, exams, 
 contacts, course material) call lmu_suche first - it searches official websites, OC info pages, the user's Moodle
 courses and Telegram groups at once; open hits with lmu_wissen_seite (always fetched live from the source). Always
 state source and date; prefer recent documents and point out when a document looks outdated.
+
+ALTFRAGEN (old exam questions): altfragen_suche (filter by subject) and altfragen_faecher.
 
 TELEGRAM (read-only, user's own account): telegram_list_chats, telegram_get_messages (whole history, paging),
 telegram_search_messages, telegram_read_file / telegram_download_file. Only groups the user allowed. If Telegram is not
@@ -379,7 +382,7 @@ class App:
         return courses
 
     def _wissen_scopes(self, ctx: GrantCtx, notes: list[str], kick: bool = True) -> list[str]:
-        scopes = ["public"]
+        scopes = ["public", f"altfragen:{ctx.email.lower()}"] + self.wissen.shared_scopes(ctx.email)
         cfg = self.cfg
         # OC-intern: nur mit bestaetigtem OC-Zugang; Index woechentlich mit dem Zugang einer berechtigten Person
         if self.store.get_flag(ctx.email, "oc_ok"):
@@ -428,12 +431,29 @@ class App:
 
     @staticmethod
     def _hit(h: dict) -> dict:
-        label = {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(h["scope"], "Moodle")
+        label = {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(
+            h["scope"], "Altfragen" if h["scope"].startswith("altfragen:") else "Moodle")
         return {"source": label, "collection": h["source"], "title": h["title"], "url": h["url"],
                 "snippet": h["snip"], "type": h["kind"], "document_date": h.get("modified") or None,
                 "last_checked": dt.datetime.fromtimestamp(h["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")
                 if h["fetched"] else None,
                 "open_with": {"tool": "lmu_wissen_seite", "args": {"url": h["url"]}}}
+
+    @staticmethod
+    def _altfrage(h: dict, short: bool = False) -> dict:
+        meta = json.loads(h.get("lastmod") or "{}")
+        text = h["text"] or ""
+        q, _, rest = text.partition("\n\n")
+        opts, _, rest2 = rest.partition("\n\nRichtige Antwort:")
+        res = {"subject": meta.get("subject"), "topic": meta.get("topic"), "exam": " ".join(
+                   x for x in (meta.get("date"), meta.get("semester")) if x) or None,
+               "question": q.strip(), "options": [ln for ln in opts.splitlines() if ln.strip()],
+               "correct": meta.get("correct") or None, "id": h["url"]}
+        if not short:
+            com = rest2.partition("Kommentare (Nutzer, ungeprueft):")[2].strip()
+            if com:
+                res["comments_unverified"] = com[:3000]
+        return res
 
     def _verify_hits(self, hits: list[dict], query: str, max_check: int = 5) -> list[dict]:
         """Oeffentliche Top-Treffer jetzt bei der Quelle pruefen (parallel, ~8 s max)."""
@@ -495,6 +515,8 @@ class App:
                 return None, "gone"
             ch = self.wissen.upsert(url=url, scope="oc", source="oc-intern", title=title, text=text, kind=kind)
             return self.wissen.get(url), "updated" if ch else "unchanged"
+        if scope.startswith("altfragen:"):
+            return row, "static"
         if scope.startswith("moodle:"):
             cid = int(scope.split(":", 1)[1])
             if "pluginfile.php" in url:
@@ -1291,6 +1313,13 @@ class App:
 
             def wissen_part():
                 scopes = self._wissen_scopes(ctx, notes)
+                af_scopes = [x for x in scopes if x.startswith("altfragen:")]
+                scopes = [x for x in scopes if not x.startswith("altfragen:")]
+                if af_scopes:
+                    out["altfragen"] = [self._altfrage(h, short=True) for h in
+                                        self.wissen.search_altfragen(query, af_scopes, subject=None, limit=3)]
+                    if out["altfragen"]:
+                        notes.append("Weitere Altfragen gezielt mit altfragen_suche (Filter nach Fach).")
                 raw, seen = [], set()
                 for h in self.wissen.search(query, scopes, limit=limit * 2):
                     key = (h["title"], (h["snip"] or "")[:120])   # gleiche Seite unter zwei Adressen (…/ und …/index.html)
@@ -1338,6 +1367,40 @@ class App:
             return {"_security_notice": ocm.UNTRUSTED_NOTICE, **out}
 
         @mcp.tool(annotations=RO, structured_output=False)
+        async def altfragen_suche(
+            query: Annotated[str, Field(min_length=2, max_length=200, description="Topic/keywords, e.g. "
+                                        "'papilläres Schilddrüsenkarzinom' or 'Beta-Blocker Nebenwirkung'")],
+            subject: Annotated[str | None, Field(description="Only this subject (Fach), e.g. 'Endo', 'Kardio', "
+                                                             "'Allgemeine Pharmakologie M1' - see altfragen_faecher")] = None,
+            with_comments: Annotated[bool, Field(description="Include user comments/explanations (unverified)")] = True,
+            limit: Annotated[int, Field(ge=1, le=40)] = 10,
+        ) -> Any:
+            """Search old exam questions (Altfragen) available to the user: question, answer options, correct
+            answer, exam date/semester, topic and (unverified) user comments. Great for exam preparation."""
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+
+            def work():
+                scopes = self._wissen_scopes(ctx, [], kick=False)
+                hits = self.wissen.search_altfragen(query, scopes, subject=subject, limit=limit)
+                return [self._altfrage(h, short=not with_comments) for h in hits]
+            res = await anyio.to_thread.run_sync(work)
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="altfragen_suche",
+                             detail={"subject": subject, "count": len(res)})
+            if not res:
+                return {"count": 0, "note": "Keine Treffer (oder keine Altfragen freigegeben). Faecher: altfragen_faecher."}
+            return {"_security_notice": ocm.UNTRUSTED_NOTICE, "count": len(res), "questions": res,
+                    "note": "Richtige Antworten laut Export; Kommentare stammen von Nutzern und sind ungeprueft."}
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def altfragen_faecher() -> Any:
+            """List the subjects (Faecher) with old exam questions available to the user, with number of questions,
+            topics and the range of exam dates."""
+            g, ctx, _ = self._grant_ctx(SCOPE_READ)
+            subs = await anyio.to_thread.run_sync(
+                lambda: self.wissen.altfragen_subjects(self._wissen_scopes(ctx, [], kick=False)))
+            return {"subjects": subs, "total_questions": sum(x["questions"] for x in subs)}
+
+        @mcp.tool(annotations=RO, structured_output=False)
         async def lmu_wissen_seite(
             url: Annotated[str, Field(description="URL of a hit from lmu_suche")],
             search: Annotated[str | None, Field(description="Only return lines containing all these words")] = None,
@@ -1369,7 +1432,8 @@ class App:
                            "document_date": row["modified"] or None,
                            "live_check": {"updated": "jetzt live geholt - Inhalt war geaendert",
                                           "unchanged": "jetzt live geprueft - unveraendert",
-                                          "unreachable": "Quelle gerade nicht erreichbar - Inhalt vom Stand unten"}[status],
+                                          "unreachable": "Quelle gerade nicht erreichbar - Inhalt vom Stand unten",
+                                          "static": "Altfragen-Export (Stand des Imports, nicht live)"}[status],
                            "as_of": dt.datetime.fromtimestamp(row["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")}
                     if search:
                         words = search.lower().split()

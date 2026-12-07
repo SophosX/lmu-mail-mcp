@@ -6,7 +6,7 @@ zusaetzlich ihren **Stundenplan aus dem OC** (Campusportal der Medizinischen Fak
 Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Streamable HTTP)
 
 ## Architektur
-- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 50 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
+- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 52 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
 - `oauth.py` – eigener OAuth-2.1-Autorisierungsserver (DCR, PKCE, Refresh-Rotation, Widerruf) + API-Schluessel
 - `web.py` – Anmeldeseite `/connect` (LMU-Login + Rechteauswahl), Portal `/konto`, `/datenschutz`, `/impressum`
 - `mailbox.py` – IMAP/SMTP (Studierende: studlmu.lrz.de / postout.lrz.de; Beschaeftigte: xmail.mwn.de, standardmaessig AUS)
@@ -79,6 +79,13 @@ Aktualitaet: `lmu_suche` prueft die Top-Web-Treffer live (304/200/404), `lmu_wis
 Oeffnen live (Web direkt, OC via Tunnel, Moodle via API); weggefallene Seiten werden entfernt. Treffer tragen
 `document_date` (PDF-Metadaten/Last-Modified) und `last_checked`. Nicht enthalten: Pruefungsamt-Portal (Bot-Schutz),
 MMRS (nur MWN). Tools: `lmu_suche`, `lmu_wissen_seite`, `lmu_wissen_quellen`.
+
+### Altfragen (eigener Export, scope `altfragen:<email>`)
+Import der Export-PDFs einer Person (Format "<Fach> – Altfragen (docsdocs)", Fragen "N. Text [Datum Semester]",
+Optionen "A) …", richtige mit ✔, "Kommentar: …"): `wissen.import_altfragen(WissenDB(), "<ordner>", "<email>")` als User
+lmumail (PDFs vorher nach /var/lib/lmu-mail-mcp/… kopieren). Sichtbar nur fuer die Person und ausdruecklich
+Freigegebene: `WissenDB().share("altfragen:<owner>", "<email>")`. Tools `altfragen_suche`, `altfragen_faecher`;
+in `lmu_suche` max. 3 Altfragen-Treffer. Kein Abruf bei docsdocs selbst (AGB: kein Scraping/eigene Clients).
 
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.

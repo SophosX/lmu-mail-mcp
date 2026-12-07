@@ -55,6 +55,7 @@ CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
 CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
   INSERT INTO docs_fts(docs_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
   INSERT INTO docs_fts(rowid, title, text) VALUES (new.id, new.title, new.text); END;
+CREATE TABLE IF NOT EXISTS shares (scope TEXT NOT NULL, email TEXT NOT NULL, added REAL, PRIMARY KEY (scope, email));
 CREATE TABLE IF NOT EXISTS runs (source TEXT PRIMARY KEY, started REAL, finished REAL, pages INTEGER,
     changed INTEGER, errors INTEGER, note TEXT);
 """
@@ -114,6 +115,57 @@ class WissenDB:
             self.db.execute("INSERT OR IGNORE INTO runs (source) VALUES (?)", (source,))
             cols = ", ".join(f"{k}=?" for k in kw)
             self.db.execute(f"UPDATE runs SET {cols} WHERE source=?", (*kw.values(), source))
+
+    def share(self, scope: str, email: str) -> None:
+        with self._lock:
+            self.db.execute("INSERT OR REPLACE INTO shares VALUES (?,?,?)", (scope, email.lower(), time.time()))
+
+    def unshare(self, scope: str, email: str) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM shares WHERE scope=? AND email=?", (scope, email.lower()))
+
+    def shared_scopes(self, email: str) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self.db.execute("SELECT scope FROM shares WHERE email=?", (email.lower(),))]
+
+    def search_altfragen(self, query: str, scopes: list[str], *, subject: str | None, limit: int) -> list[dict]:
+        scopes = [x for x in scopes if x.startswith("altfragen:")]
+        if not scopes:
+            return []
+        words = [w for w in re.findall(r"[\w\-]+", query.lower()) if len(w) > 1][:12]
+        sql_base = ("SELECT d.url, d.title, d.text, d.lastmod, d.scope, bm25(docs_fts, 3.0, 1.0) AS score FROM docs_fts "
+                    "JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH ? AND d.scope IN (%s)"
+                    % ",".join("?" * len(scopes)))
+        out: list[dict] = []
+        for mode in ("and", "or"):
+            if not words:
+                break
+            terms = [f'"{w}"*' if len(w) >= 4 else f'"{w}"' for w in words]
+            args: list = [(" AND " if mode == "and" else " OR ").join(terms), *scopes]
+            sql = sql_base
+            if subject:
+                sql += " AND json_extract(d.lastmod, '$.subject') LIKE ?"
+                args.append(f"%{subject}%")
+            sql += " ORDER BY score LIMIT ?"
+            args.append(limit)
+            with self._lock:
+                try:
+                    out = [dict(r) for r in self.db.execute(sql, args)]
+                except sqlite3.OperationalError:
+                    out = []
+            if out or len(words) == 1:
+                break
+        return out
+
+    def altfragen_subjects(self, scopes: list[str]) -> list[dict]:
+        scopes = [x for x in scopes if x.startswith("altfragen:")]
+        if not scopes:
+            return []
+        with self._lock:
+            return [dict(r) for r in self.db.execute(
+                "SELECT json_extract(lastmod,'$.subject') AS subject, COUNT(*) AS questions, "
+                "COUNT(DISTINCT json_extract(lastmod,'$.topic')) AS topics, MIN(modified) AS oldest, MAX(modified) AS newest "
+                "FROM docs WHERE scope IN (%s) GROUP BY subject ORDER BY subject" % ",".join("?" * len(scopes)), scopes)]
 
     def runs(self) -> dict[str, dict]:
         with self._lock:
@@ -586,3 +638,104 @@ def live_refresh_public(db: WissenDB, url: str, timeout: float = 8.0) -> dict:
     with db._lock:
         db.db.execute("UPDATE docs SET modified=? WHERE url=?", (_doc_date(kind, data, rh), url))
     return {"status": "updated" if changed else "unchanged", "row": db.get(url)}
+
+
+# --------------------------------------------------------------------------- Altfragen-Import (eigener Export)
+_Q_START = re.compile(r"^(\d{1,5})\.\s+(.*)$")
+_OPT = re.compile(r"^([A-H])\)\s+(.*)$")
+_TOPIC = re.compile(r"^(?!\d+\.\s)(.{2,120}?)\s+\((\d+)\)$")
+_DATE = re.compile(r"\[(\d{4}-\d{2}-\d{2})\s*([^\]]*)\]\s*$")
+
+
+def parse_altfragen_pdf(path: str) -> tuple[str, list[dict]]:
+    """Export-PDF ('<Fach> – Altfragen (docsdocs)') -> (Fach, [Fragen])."""
+    from pypdf import PdfReader
+    lines: list[str] = []
+    for p in PdfReader(path).pages:
+        lines += [ln.rstrip() for ln in (p.extract_text() or "").splitlines()]
+    head = lines[0] if lines else ""
+    if lines and "Altfragen" not in head and len(lines) > 1:   # Titel bricht in eine zweite Zeile um
+        head = head + " " + lines[1]
+        lines = [head] + lines[2:]
+    subject = re.sub(r"\s*[–-]\s*Altfragen.*$", "", head).strip() or Path(path).stem
+    qs: list[dict] = []
+    topic, cur, field = "", None, None
+
+    def flush():
+        if cur:
+            qs.append(cur)
+    for ln in lines[1:]:
+        s = ln.strip()
+        if not s or s.startswith("Stand ") and "Fragen" in s or s.startswith("ungeprüft"):
+            continue
+        m_t = _TOPIC.match(s)
+        m_q = _Q_START.match(s)
+        if m_t and not _OPT.match(s) and (cur is None or field in ("comment", "opt")) and not m_q:
+            flush()
+            cur, field, topic = None, None, m_t.group(1).strip()
+            continue
+        if m_q and (cur is None or field in ("opt", "comment")):
+            flush()
+            cur = {"subject": subject, "topic": topic, "nr": int(m_q.group(1)), "question": m_q.group(2),
+                   "options": [], "comments": [], "date": "", "semester": ""}
+            field = "q"
+            continue
+        if cur is None:
+            continue
+        m_o = _OPT.match(s)
+        if m_o and field in ("q", "opt"):
+            cur["options"].append([m_o.group(1), m_o.group(2)])
+            field = "opt"
+        elif s.startswith("Kommentar:"):
+            cur["comments"].append(s[len("Kommentar:"):].strip())
+            field = "comment"
+        elif field == "q":
+            cur["question"] += " " + s
+        elif field == "opt":
+            cur["options"][-1][1] += " " + s
+        elif field == "comment":
+            cur["comments"][-1] += " " + s
+    flush()
+    for q in qs:
+        m = _DATE.search(q["question"])
+        if m:
+            q["date"], q["semester"] = m.group(1), m.group(2).strip()
+            q["question"] = q["question"][:m.start()].strip()
+        q["question"] = re.sub(r"\s*\(Bitte kreuzen Sie (?:eine|zwei|die richtige) Antworte?n? an!?\)\s*", " ", q["question"]).strip()
+        q["correct"] = [o[0] for o in q["options"] if "✔" in o[1]]
+        for o in q["options"]:
+            o[1] = o[1].replace("✔", "").strip()
+    return subject, qs
+
+
+def altfrage_text(q: dict) -> str:
+    opts = "\n".join(f"{k}) {v}" + ("   <- richtig" if k in q["correct"] else "") for k, v in q["options"])
+    parts = [q["question"], opts, f"Richtige Antwort: {', '.join(q['correct']) or 'nicht markiert'}"]
+    if q["comments"]:
+        parts.append("Kommentare (Nutzer, ungeprueft):\n- " + "\n- ".join(q["comments"]))
+    return "\n\n".join(parts)
+
+
+def import_altfragen(db: WissenDB, pdf_dir: str, owner_email: str, log_fn=print) -> dict:
+    """Altfragen-Export einer Person -> scope 'altfragen:<email>' (nur sie und ausdruecklich Freigegebene)."""
+    scope = f"altfragen:{owner_email.lower()}"
+    started = time.time()
+    total, per_subject = 0, {}
+    for pdf in sorted(Path(pdf_dir).rglob("*.pdf")):
+        subject, qs = parse_altfragen_pdf(str(pdf))
+        per_subject[subject] = len(qs)
+        slug = re.sub(r"[^a-z0-9]+", "-", subject.lower()).strip("-")
+        for i, q in enumerate(qs, 1):   # Nummern beginnen pro Thema neu -> laufende Nummer als Schluessel
+            url = f"altfragen://{owner_email.lower()}/{slug}/{i:05d}"
+            title = f"{subject} › {q['topic']} › Frage {q['nr']}" + (f" ({q['date']} {q['semester']})" if q["date"] else "")
+            db.upsert(url=url, scope=scope, source=scope, title=title, text=altfrage_text(q), kind="altfrage",
+                      lastmod=json.dumps({"subject": subject, "topic": q["topic"], "date": q["date"],
+                                          "semester": q["semester"], "correct": q["correct"]}, ensure_ascii=False))
+            with db._lock:
+                db.db.execute("UPDATE docs SET modified=? WHERE url=?", (q["date"] or None, url))
+            total += 1
+        log_fn(f"  {subject}: {len(qs)} Fragen")
+    removed = db.prune(scope, started - 60)
+    db.run(scope, started=started, finished=time.time(), pages=total, changed=total, errors=0,
+           note=f"Import {len(per_subject)} Faecher, {removed} alte entfernt")
+    return {"questions": total, "subjects": per_subject}
