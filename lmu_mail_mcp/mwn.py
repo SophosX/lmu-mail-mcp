@@ -106,6 +106,23 @@ class Http:
             raise MwnError("Antwort zu gross.")
         return Resp(status, final, raw.decode(charset, errors="replace"))
 
+    def download(self, url: str, max_bytes: int = MAX_BODY) -> tuple[int, str, str, str, bytes]:
+        """-> (status, final_url, content_type, filename, data)"""
+        if not url.startswith("https://"):
+            raise MwnError("Nur HTTPS-Adressen erlaubt.")
+        try:
+            r = self.opener.open(urllib.request.Request(url), timeout=self.timeout)
+        except urllib.error.HTTPError as ex:
+            return ex.code, ex.geturl(), "", "", b""
+        with r:
+            data = r.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise MwnError(f"Datei zu gross (max. {max_bytes // (1024 * 1024)} MB).")
+            cd = r.headers.get("Content-Disposition", "")
+            m = re.search(r"filename\*=UTF-8''([^;]+)", cd) or re.search(r'filename="?([^";]+)"?', cd)
+            name = urllib.parse.unquote(m.group(1)) if m else ""
+            return r.status, r.geturl(), (r.headers.get_content_type() or ""), name, data
+
     def get(self, url: str, headers: dict | None = None) -> Resp:
         return self.request("GET", url, headers=headers)
 

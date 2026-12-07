@@ -3,6 +3,7 @@
   stats                         Kennzahlen
   grants [--email X]            Verbindungen auflisten
   revoke GRANT_ID               Verbindung widerrufen
+  set-scopes GRANT_ID [--scopes a,b] [--reason TEXT]   Rechte einer Verbindung aendern (Standard: alle)
   delete-user EMAIL             Alle Daten einer Person loeschen
   block EMAIL [--reason ..]     Person sperren (alle Tokens werden sofort ungueltig)
   unblock EMAIL
@@ -215,6 +216,17 @@ def cmd_health(store, cfg, args):
     sys.exit(1 if failed else 0)
 
 
+def cmd_set_scopes(store, cfg, args):
+    g = store.get_grant(args.grant_id)
+    if not g:
+        sys.exit("Unbekannte Verbindung")
+    scopes = [x for x in ALL_SCOPES if x in set(args.scopes.split(",")) | {SCOPE_READ}]
+    store.set_grant_scopes(g.id, scopes)
+    store.audit(email=g.email, grant_id=g.id, client="Admin", action="scopes_changed_by_admin",
+                detail={"from": g.scopes, "to": scopes, "reason": args.reason or ""})
+    print(f"{g.id} ({g.email}, {g.label}): {' '.join(g.scopes)}  ->  {' '.join(scopes)}")
+
+
 def main():
     p = argparse.ArgumentParser(prog="lmu-mail-admin", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -222,6 +234,8 @@ def main():
     sub.add_parser("stats")
     s = sub.add_parser("grants"); s.add_argument("--email")
     s = sub.add_parser("revoke"); s.add_argument("grant_id")
+    s = sub.add_parser("set-scopes"); s.add_argument("grant_id")
+    s.add_argument("--scopes", default=",".join(ALL_SCOPES)); s.add_argument("--reason")
     s = sub.add_parser("delete-user"); s.add_argument("email")
     s = sub.add_parser("block"); s.add_argument("email"); s.add_argument("--reason")
     s = sub.add_parser("unblock"); s.add_argument("email")
@@ -240,7 +254,7 @@ def main():
     cfg = load_config()
     store = Store(cfg.db_path)
     try:
-        {"stats": cmd_stats, "grants": cmd_grants, "revoke": cmd_revoke, "delete-user": cmd_delete_user,
+        {"stats": cmd_stats, "grants": cmd_grants, "revoke": cmd_revoke, "set-scopes": cmd_set_scopes, "delete-user": cmd_delete_user,
          "block": cmd_block, "unblock": cmd_unblock, "audit": cmd_audit, "create-key": cmd_create_key,
          "health": cmd_health}[args.cmd](store, cfg, args)
     finally:

@@ -6,7 +6,7 @@ zusaetzlich ihren **Stundenplan aus dem OC** (Campusportal der Medizinischen Fak
 Oeffentlich: https://lmu-mail.alexanderfesl.com  ·  MCP-Endpunkt: `/mcp` (Streamable HTTP)
 
 ## Architektur
-- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 21 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
+- `lmu_mail_mcp/server.py` – MCPServer (mcp 2.3) mit 29 Tools, stateless Streamable HTTP, uvicorn auf 127.0.0.1:8095
 - `oauth.py` – eigener OAuth-2.1-Autorisierungsserver (DCR, PKCE, Refresh-Rotation, Widerruf) + API-Schluessel
 - `web.py` – Anmeldeseite `/connect` (LMU-Login + Rechteauswahl), Portal `/konto`, `/datenschutz`, `/impressum`
 - `mailbox.py` – IMAP/SMTP (Studierende: studlmu.lrz.de / postout.lrz.de; Beschaeftigte: xmail.mwn.de, standardmaessig AUS)
@@ -35,6 +35,16 @@ Tool-Anfrage (nur dann ist das Passwort entschluesselbar):
    im OC durch den Tunnel, Link aus `#ical_feed_url` auf `/de/oc_event/scheduler`.
 4. Termine 30 min im RAM; VPN-Konfig + Feed-Link AES-GCM mit dem Datenschluessel der Verbindung in Tabelle `calendars`.
 Tools: `list_calendar_events`, `search_calendar_events`, `calendar_status` (Scope `mail:read`). Ersteinrichtung ~10-20 s.
+
+### Weiterer OC-Zugriff (`oc.py`, gemeinsamer Tunnel-Zugang `zugang.py`)
+OC-Sitzung (Cookies) pro Verbindung 20 min im RAM, Passwort nur zum (Neu-)Login waehrend einer Anfrage.
+Lesen (`mail:read`): `oc_list_my_courses` (/de/oc_event/course_list), `oc_list_bookable_courses` (/de/oc_event/tree_book),
+`oc_get_course` (/de/node/ID + /resource), `oc_read_resource` (/oc_event/resource/download/ID; PDF/DOCX/PPTX -> Text),
+`oc_exam_results` (Aushaenge in Ergebnis-/Klausurkursen), `oc_read_page` (beliebige /de/-Seite, Aktionspfade gesperrt).
+**Ergebnislisten mit Matrikelnummern werden gefiltert** (nur eigene Zeile + Kopf/Notenschluessel); Matrikelnummer
+in Tabelle `profiles` je E-Mail. Buchen/Stornieren (`oc:book`): POST `/de/event/book|unbook/ID` wie der Button im
+OC; immer Vorschau (confirm=false), max. `oc_bookings_per_day`; Kurse mit Zusatzformular nur im Browser.
+Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.
 
 ## Betrieb

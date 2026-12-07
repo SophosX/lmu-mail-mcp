@@ -402,7 +402,7 @@ Header: Authorization: Bearer {e(key)}</pre>
 <h2>Was dieser Dienst tut</h2>
 <p>Der Dienst verbindet dein LMU-Postfach mit KI-Assistenten deiner Wahl. Er greift per IMAP/SMTP auf die
 Mailserver des LRZ zu – nur dann, wenn ein von dir verbundener Assistent eine Aktion ausfuehrt.</p>
-<h2>Stundenplan (Medizin)</h2>
+<h2>Campusportal der Medizin (OC): Stundenplan, Kurse, Unterlagen, Noten, Buchungen</h2>
 <p>Auf Anfrage deines Assistenten liest der Dienst deinen Stundenplan aus dem Campusportal der Medizinischen
 Fakultaet (OC). Das OC ist nur aus dem Muenchner Wissenschaftsnetz erreichbar. Deshalb meldet sich der Dienst mit
 deinen LMU-Zugangsdaten im VPN-Portal des LRZ an, legt dort eine VPN-Konfiguration mit dem Namen
@@ -412,6 +412,13 @@ Tunnel auf. Ueber den Tunnel meldet er sich im OC an und liest deinen persoenlic
 und iCal-Link werden wie das Passwort verschluesselt gespeichert; die Termine werden nur bis zu
 {self.cfg.calendar_cache_minutes} Minuten im Arbeitsspeicher gehalten. Das LRZ erlaubt nur wenige aktive
 VPN-Konfigurationen pro Person; der Dienst loescht deshalb seine eigenen veralteten Konfigurationen selbst.</p>
+<p>Auf dieselbe Weise liest der Dienst auf Anfrage deines Assistenten weitere OC-Inhalte: deine Kurse, die
+Buchungsliste, Kursseiten und deren Unterlagen sowie deine veroeffentlichten Klausurergebnisse. Ergebnislisten mit
+Matrikelnummern werden vor der Weitergabe gefiltert: Dein Assistent erhaelt nur deine eigene Zeile und allgemeine
+Angaben (z. B. Notenschluessel), nie die Ergebnisse anderer Studierender. Dafuer wird deine Matrikelnummer zu deiner
+E-Mail-Adresse gespeichert. Die OC-Sitzung wird bis zu 20 Minuten im Arbeitsspeicher gehalten. Kurse bucht oder
+storniert der Dienst nur mit dem gesonderten Recht <b>oc:book</b> und erst nach einer Vorschau und deiner Bestaetigung
+im Assistenten; hoechstens {self.cfg.oc_bookings_per_day} Buchungen pro Tag.</p>
 <h2>Welche Daten gespeichert werden</h2><ul>
 <li><b>Zugangsdaten:</b> E-Mail-Adresse, Benutzername und Passwort (bei Nutzung des Stundenplans zusaetzlich
 VPN-Konfiguration und iCal-Link). Das Passwort wird mit AES-256-GCM

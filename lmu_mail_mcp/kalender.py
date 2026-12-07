@@ -16,10 +16,8 @@ import datetime as dt
 import html
 import logging
 import re
-import threading
 import time
 import urllib.parse
-from collections import defaultdict
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
@@ -183,13 +181,11 @@ class Cached:
 
 
 class CalendarService:
-    def __init__(self, store, *, profile_id: str, cache_minutes: int, max_parallel: int):
+    def __init__(self, store, access, *, cache_minutes: int):
         self.store = store
-        self.profile_id = profile_id
+        self.access = access
         self.ttl = cache_minutes * 60
         self._cache: dict[str, Cached] = {}
-        self._locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
-        self._sem = threading.BoundedSemaphore(max_parallel)
 
     def drop(self, grant_id: str) -> None:
         self._cache.pop(grant_id, None)
@@ -213,73 +209,53 @@ class CalendarService:
             out["cache_age_minutes"] = int((time.time() - c.fetched) / 60)
         return out
 
-    def events(self, *, grant_id: str, email: str, label: str, data_key: bytes, login: str, password: str,
-               refresh: bool = False) -> tuple[list[Event], float]:
-        with self._locks[grant_id]:
-            c = self._cache.get(grant_id)
+    def events(self, ctx, refresh: bool = False) -> tuple[list[Event], float]:
+        with self.access.lock(ctx.grant_id):
+            c = self._cache.get(ctx.grant_id)
             age = time.time() - c.fetched if c else None
             if c and (age < self.ttl and not refresh or age < 120):
                 return c.events, c.fetched
-            events = self._refresh(grant_id, email, label, data_key, login, password)
-            self._cache[grant_id] = Cached(time.time(), events)
-            return events, self._cache[grant_id].fetched
+            events = self._refresh(ctx)
+            self._cache[ctx.grant_id] = Cached(time.time(), events)
+            return events, self._cache[ctx.grant_id].fetched
 
-    def _refresh(self, grant_id, email, label, data_key, login, password) -> list[Event]:
-        row = self.store.get_calendar(grant_id)
-        now = time.time()
-        if row and row["status"] == "kein OC-Zugang" and now - (row["updated"] or 0) < NO_OC_RETRY_S:
+    def _refresh(self, ctx) -> list[Event]:
+        gid = ctx.grant_id
+        row = self.store.get_calendar(gid)
+        if row and row["status"] == "kein OC-Zugang" and time.time() - (row["updated"] or 0) < NO_OC_RETRY_S:
             raise CalendarError("Fuer dieses LMU-Konto wurde kein OC-Stundenplan gefunden (Campusportal der "
                                 "Medizinischen Fakultaet). Naechster Versuch automatisch in einigen Stunden.")
-        vpn, feed = None, None
-        if row and row["enc_vpn"] and (row["vpn_expires"] or 0) > now + 86400:
-            vpn = mwn.VpnConfig.from_json(crypto.decrypt_blob(data_key, row["enc_vpn"], grant_id, "vpn"))
-        if row and row["enc_feed"]:
-            feed = crypto.decrypt_blob(data_key, row["enc_feed"], grant_id, "feed")
+        feed = crypto.decrypt_blob(ctx.data_key, row["enc_feed"], gid, "feed") if row and row["enc_feed"] else None
 
-        for attempt in (1, 2):
-            fresh_vpn = vpn is None
-            if fresh_vpn:
+        def fetch(src: str) -> str:
+            nonlocal feed
+            if feed:
                 try:
-                    vpn = mwn.create_vpn_config(
-                        login, password, label=label, tag=grant_id[2:8], profile_id=self.profile_id,
-                        live_tags={g.id[2:8] for g in self.store.list_grants(email)})
-                except mwn.MwnError as ex:
-                    self.store.save_calendar(grant_id, status="Fehler", detail=str(ex)[:300])
-                    raise
-                self.store.save_calendar(grant_id, enc_vpn=crypto.encrypt_blob(data_key, vpn.to_json(), grant_id, "vpn"),
-                                         vpn_expires=vpn.expires)
-            try:
-                with self._sem, mwn.tunnel(grant_id, vpn) as src:
-                    text = None
-                    if feed:
-                        try:
-                            text = fetch_feed(src, feed)
-                        except FeedGone:
-                            feed = None
-                    if text is None:
-                        feed = discover_feed(src, login, password)
-                        if not feed:
-                            self.store.save_calendar(grant_id, status="kein OC-Zugang", enc_feed=None,
-                                                     detail="Kein iCal-Link im OC gefunden.")
-                            raise CalendarError("Fuer dieses LMU-Konto wurde kein OC-Stundenplan gefunden "
-                                                "(Campusportal der Medizinischen Fakultaet).")
-                        self.store.save_calendar(grant_id, enc_feed=crypto.encrypt_blob(data_key, feed, grant_id, "feed"))
-                        text = fetch_feed(src, feed)
-            except (OSError, TimeoutError) as ex:
-                # Tunnel steht, aber nichts kommt durch: VPN-Zugang evtl. widerrufen -> einmal neu holen
-                log.warning("Kalender-Abruf ueber Tunnel fehlgeschlagen (%s), Versuch %s", type(ex).__name__, attempt)
-                if attempt == 1 and not fresh_vpn:
-                    vpn = None
-                    continue
-                self.store.save_calendar(grant_id, status="Fehler", detail="Keine Verbindung durch das LRZ-VPN.")
-                raise CalendarError("Keine Verbindung zum OC durch das LRZ-VPN. Bitte spaeter erneut versuchen.")
-            except FeedGone:
-                self.store.save_calendar(grant_id, status="Fehler", detail="iCal-Link ungueltig.")
-                raise CalendarError("Der OC-Kalender-Link ist ungueltig. Bitte spaeter erneut versuchen.")
-            events = parse_ical(text)
-            self.store.save_calendar(grant_id, status="ok", detail=None, last_fetch=time.time(), events=len(events))
-            return events
-        raise CalendarError("Kalender-Abruf fehlgeschlagen.")
+                    return fetch_feed(src, feed)
+                except FeedGone:
+                    feed = None
+            feed = discover_feed(src, ctx.login, ctx.password)
+            if not feed:
+                self.store.save_calendar(gid, status="kein OC-Zugang", enc_feed=None,
+                                         detail="Kein iCal-Link im OC gefunden.")
+                raise CalendarError("Fuer dieses LMU-Konto wurde kein OC-Stundenplan gefunden "
+                                    "(Campusportal der Medizinischen Fakultaet).")
+            self.store.save_calendar(gid, enc_feed=crypto.encrypt_blob(ctx.data_key, feed, gid, "feed"))
+            return fetch_feed(src, feed)
+
+        try:
+            text = self.access.run(ctx, fetch)
+        except FeedGone:
+            self.store.save_calendar(gid, status="Fehler", detail="iCal-Link ungueltig.")
+            raise CalendarError("Der OC-Kalender-Link ist ungueltig. Bitte spaeter erneut versuchen.")
+        except CalendarError:
+            raise
+        except mwn.MwnError as ex:
+            self.store.save_calendar(gid, status="Fehler", detail=str(ex)[:300])
+            raise
+        events = parse_ical(text)
+        self.store.save_calendar(gid, status="ok", detail=None, last_fetch=time.time(), events=len(events))
+        return events
 
 
 def select(events: list[Event], start: dt.date, end: dt.date, text: str | None = None) -> list[Event]:

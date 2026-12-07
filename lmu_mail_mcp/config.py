@@ -17,12 +17,14 @@ CONFIG_PATH = Path(os.environ.get("LMU_MAIL_CONFIG", "/etc/lmu-mail-mcp/config.t
 SCOPE_READ = "mail:read"
 SCOPE_ORGANIZE = "mail:organize"
 SCOPE_SEND = "mail:send"
-ALL_SCOPES = [SCOPE_READ, SCOPE_ORGANIZE, SCOPE_SEND]
+SCOPE_OC_BOOK = "oc:book"
+ALL_SCOPES = [SCOPE_READ, SCOPE_ORGANIZE, SCOPE_SEND, SCOPE_OC_BOOK]
 SCOPE_LABELS = {
-    SCOPE_READ: "E-Mails und Ordner lesen und durchsuchen; Stundenplan aus dem OC der Medizin lesen (ueber dein "
-                "LRZ-VPN, das der Dienst dafuer mit deinen Zugangsdaten einrichtet)",
+    SCOPE_READ: "E-Mails und Ordner lesen und durchsuchen; im OC der Medizin Stundenplan, Kurse, Unterlagen und "
+                "eigene Noten lesen (ueber dein LRZ-VPN, das der Dienst dafuer mit deinen Zugangsdaten einrichtet)",
     SCOPE_ORGANIZE: "E-Mails markieren, verschieben, in den Papierkorb legen, Ordner anlegen, Entwuerfe speichern",
     SCOPE_SEND: "E-Mails in deinem Namen versenden, beantworten und weiterleiten",
+    SCOPE_OC_BOOK: "Im OC der Medizin Kurse in deinem Namen buchen und Buchungen stornieren (immer erst Vorschau)",
 }
 
 
@@ -108,6 +110,9 @@ class Config:
     eduvpn_profile: str = "lmu-split-wg_wireguard+udp"
     calendar_cache_minutes: int = 30
     calendar_max_parallel: int = 3
+    # Weiterer OC-Zugriff (Kurse, Unterlagen, Noten, Seiten; Buchen mit Recht oc:book)
+    enable_oc: bool = True
+    oc_bookings_per_day: int = 10
     limits: Limits = field(default_factory=Limits)
 
     @property

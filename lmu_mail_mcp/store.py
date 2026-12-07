@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS blocked (email TEXT PRIMARY KEY, reason TEXT, ts REAL
 CREATE TABLE IF NOT EXISTS calendars (
     grant_id TEXT PRIMARY KEY, enc_vpn BLOB, vpn_expires REAL, enc_feed BLOB,
     status TEXT, detail TEXT, last_fetch REAL, events INTEGER, updated REAL);
+CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, student_id TEXT, updated REAL);
 """
 
 
@@ -170,6 +171,7 @@ class Store:
             self.delete_grant(g.id)
         with self._lock:
             self._db.execute("DELETE FROM sessions WHERE email=?", (email,))
+            self._db.execute("DELETE FROM profiles WHERE email=?", (email,))
             self._db.execute("DELETE FROM audit WHERE email=?", (email,))
             self._db.execute("DELETE FROM sends WHERE email=?", (email,))
             self._db.execute("DELETE FROM login_failures WHERE email=?", (email,))
@@ -224,6 +226,27 @@ class Store:
                 cols = ", ".join(f"{k}=?" for k in fields)
                 self._db.execute(f"UPDATE calendars SET {cols}, updated=? WHERE grant_id=?",
                                  (*fields.values(), time.time(), grant_id))
+
+    def set_grant_scopes(self, grant_id: str, scopes: list[str]) -> None:
+        """Rechte einer Verbindung aendern (auch in allen bestehenden Tokens)."""
+        with self._lock:
+            self._db.execute("UPDATE grants SET scopes=? WHERE id=?", (" ".join(scopes), grant_id))
+            for r in self._db.execute("SELECT hash, meta FROM tokens WHERE grant_id=?", (grant_id,)).fetchall():
+                meta = json.loads(r["meta"] or "{}")
+                meta["scopes"] = scopes
+                self._db.execute("UPDATE tokens SET meta=? WHERE hash=?", (json.dumps(meta), r["hash"]))
+
+    # -- Profil (Matrikelnummer fuer gefilterte Ergebnislisten) ---------------
+    def get_student_id(self, email: str) -> str | None:
+        r = self._one("SELECT student_id FROM profiles WHERE email=?", (email.lower(),))
+        return r["student_id"] if r else None
+
+    def set_student_id(self, email: str, student_id: str) -> None:
+        self._x("INSERT OR REPLACE INTO profiles VALUES (?,?,?)", (email.lower(), student_id, time.time()))
+
+    def count_actions(self, email: str, action: str, since: float) -> int:
+        return self._one("SELECT COUNT(*) c FROM audit WHERE email=? AND action=? AND ok=1 AND ts>?",
+                         (email.lower(), action, since))["c"]
 
     # -- Portal-Sitzungen ---------------------------------------------------
     def create_session(self, email: str, ttl: int = 1800) -> tuple[str, str]:
