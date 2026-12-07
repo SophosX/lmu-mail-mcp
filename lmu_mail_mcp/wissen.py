@@ -55,6 +55,8 @@ CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
 CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
   INSERT INTO docs_fts(docs_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
   INSERT INTO docs_fts(rowid, title, text) VALUES (new.id, new.title, new.text); END;
+CREATE TABLE IF NOT EXISTS moodle_courses (cid INTEGER PRIMARY KEY, name TEXT, open INTEGER NOT NULL DEFAULT 0,
+    method TEXT, checked REAL);
 CREATE TABLE IF NOT EXISTS shares (scope TEXT NOT NULL, email TEXT NOT NULL, added REAL, PRIMARY KEY (scope, email));
 CREATE TABLE IF NOT EXISTS runs (source TEXT PRIMARY KEY, started REAL, finished REAL, pages INTEGER,
     changed INTEGER, errors INTEGER, note TEXT);
@@ -123,6 +125,20 @@ class WissenDB:
             self.db.execute("INSERT OR IGNORE INTO runs (source) VALUES (?)", (source,))
             cols = ", ".join(f"{k}=?" for k in kw)
             self.db.execute(f"UPDATE runs SET {cols} WHERE source=?", (*kw.values(), source))
+
+    def set_course(self, cid: int, name: str, open_: bool, method: str) -> None:
+        with self._lock:
+            self.db.execute("INSERT OR REPLACE INTO moodle_courses VALUES (?,?,?,?,?)",
+                            (cid, name, 1 if open_ else 0, method, time.time()))
+
+    def open_courses(self) -> list[int]:
+        with self._lock:
+            return [r[0] for r in self.db.execute("SELECT cid FROM moodle_courses WHERE open=1")]
+
+    def course_info(self, cid: int) -> dict | None:
+        with self._lock:
+            r = self.db.execute("SELECT * FROM moodle_courses WHERE cid=?", (cid,)).fetchone()
+        return dict(r) if r else None
 
     def share(self, scope: str, email: str) -> None:
         with self._lock:
@@ -597,6 +613,22 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
     changed = files = 0
     secs = moodle.call(ctx, "core_course_get_contents", courseid=cid)
     from .moodle import _clean_html
+    try:   # offen = Gastzugang oder Selbsteinschreibung ohne Schluessel -> fuer alle mit Moodle-Zugang sichtbar
+        methods = moodle.call(ctx, "core_enrol_get_course_enrolment_methods", courseid=cid)
+        on = [m for m in methods if m.get("status") in (True, 1, "1", "true")]
+        how = "zuteilung"
+        if any(m.get("type") == "guest" for m in on):
+            how = "gast"
+        else:
+            for m in on:
+                if m.get("type") == "self":
+                    info = moodle.call(ctx, "enrol_self_get_instance_info", instanceid=m["id"])
+                    how = "selbst-mit-schluessel" if info.get("enrolpassword") else "selbst"
+                    if how == "selbst":
+                        break
+        db.set_course(cid, cname, how in ("gast", "selbst"), how)
+    except Exception:
+        log.warning("Einschreibe-Methoden fuer Kurs %s nicht lesbar", cid)
     for s in secs:
         sname = s.get("name") or f"Abschnitt {s.get('section')}"
         if s.get("summary"):

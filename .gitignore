@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 *.db
 *.db-*
+webui/dist/
+webui/node_modules/

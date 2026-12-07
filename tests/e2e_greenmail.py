@@ -69,7 +69,9 @@ def _login(self, user, password, **kw):  # GreenMail bietet ohne TLS kein AUTH a
 smtplib.SMTP.login = _login
 
 tmp = tempfile.mkdtemp()
-cfg = C.Config(public_url=BASE, listen_port=PORT, db_path=f"{tmp}/state.db")
+cfg = C.Config(public_url=BASE, listen_port=PORT, db_path=f"{tmp}/state.db", wissen_db_path=f"{tmp}/wissen.db")
+from lmu_mail_mcp import hybrid  # noqa: E402
+hybrid.EMBED_URL = "http://127.0.0.1:9/search"   # kein Embedding-Dienst im Test -> reine Stichwortsuche
 cfg.limits.send_per_hour = 6
 
 from lmu_mail_mcp.server import App  # noqa: E402
@@ -348,6 +350,83 @@ async def readonly_test(c):
     check("folders" in r, "nur-lesen darf lesen")
     return True
 
+# --- Web-API (studi.alexanderfesl.com) -----------------------------------------
+def web_test():
+    # Keine echten LMU-Zugriffe im Test: Moodle/OC/Telegram aus, OC-Pruefung als erledigt markieren
+    app._user_courses = lambda ctx: []
+    app.store.set_flag(USER, "oc_checked")
+    tg_before = cfg.enable_telegram
+    cfg.enable_telegram = False
+    from lmu_mail_mcp import wissen as W   # Live-Pruefung bei example.org wuerde 404 -> "gone" liefern
+    W.live_refresh_public = lambda db, url: {"status": "unchanged", "row": db.get(url)}
+    app.wissen.upsert(url="https://example.org/rueckmeldung", scope="public", source="test", kind="page",
+                      title="Rückmeldung zum Sommersemester",
+                      text="Die Rückmeldung zum Sommersemester erfolgt durch Zahlung des Semesterbeitrags " * 3)
+    app.wissen.upsert(url="https://example.org/geheim", scope="moodle:999999", source="moodle:999999", kind="page",
+                      title="Geschlossener Kurs", text="Interne Kursinformationen nur fuer Eingeschriebene " * 3)
+    w = httpx2.Client(base_url=BASE, timeout=60)
+    r = w.post("/api/web/login", json={"email": USER, "password": PW})
+    check(r.status_code == 403, "Web-Login ohne X-Studi-Header abgelehnt (CSRF)")
+    r = w.post("/api/web/login", json={"email": USER, "password": "falsch"}, headers={"X-Studi": "1"})
+    check(r.status_code == 401 and "error" in r.json(), "Web-Login mit falschem Passwort abgelehnt")
+    r = w.post("/api/web/login", json={"email": USER, "password": PW}, headers={"X-Studi": "1"})
+    sc = r.headers.get("set-cookie", "")
+    check(r.status_code == 200 and r.json()["email"] == USER, "Web-Login ok", r.text)
+    check("studi_session=ws_" in sc and "HttpOnly" in sc and "Secure" in sc and "samesite=strict" in sc.lower(),
+          "Sitzungs-Cookie HttpOnly + Secure + SameSite=Strict", sc)
+    check(r.headers.get("cache-control") == "no-store", "API-Antworten nicht zwischenspeichern")
+    token = re.search(r"studi_session=([^;]+)", sc).group(1)
+    ck = {"Cookie": f"studi_session={token}"}
+    g = [x for x in app.store.list_grants(USER) if x.kind == "web"]
+    check(len(g) == 1 and g[0].label == "Web (studi)", "eigener Web-Zugang angelegt")
+    check(w.get("/api/web/me").status_code == 401, "ohne Cookie: 401")
+    check(w.get("/api/web/me", headers={"Cookie": "studi_session=ws_falsch"}).status_code == 401, "falsches Cookie: 401")
+    me = w.get("/api/web/me", headers=ck).json()
+    check(me["email"] == USER, "/me liefert Konto", str(me))
+    r = w.get("/api/web/search", params={"q": "x"}, headers=ck)
+    check(r.status_code == 400, "zu kurze Suche abgelehnt")
+    res = w.get("/api/web/search", params={"q": "Rückmeldung Semesterbeitrag", "sources": "wissen,mail"},
+                headers=ck).json()
+    urls = [h["url"] for h in res.get("wissen", [])]
+    check("https://example.org/rueckmeldung" in urls, "Web-Suche findet Wissensbasis-Treffer", str(res)[:300])
+    check("https://example.org/geheim" not in urls, "geschlossener Moodle-Kurs nicht sichtbar")
+    res = w.get("/api/web/search", params={"q": "Klausurtermin", "sources": "mail"}, headers=ck).json()
+    check(any("Klausurtermin" in (m.get("subject") or "") for m in res.get("mail", [])), "Web-Suche in eigener Mail",
+          str(res)[:300])
+    r = w.get("/api/web/doc", params={"url": "https://example.org/geheim"}, headers=ck)
+    check(r.status_code == 403, "Dokument aus fremdem Kurs: 403")
+    r = w.get("/api/web/doc", params={"url": "https://example.org/gibtsnicht"}, headers=ck)
+    check(r.status_code == 404, "unbekanntes Dokument: 404")
+    app.wissen.set_course(999999, "Offener Testkurs", True, "selbst")
+
+    def no_moodle(ctx):
+        raise RuntimeError("kein Med.Moodle-Zugang")
+    app._user_courses = no_moodle
+    res = w.get("/api/web/search", params={"q": "Interne Kursinformationen", "sources": "wissen"}, headers=ck).json()
+    check(not any(h["url"] == "https://example.org/geheim" for h in res.get("wissen", [])),
+          "offener Kurs ohne Moodle-Zugang nicht sichtbar")
+    app._user_courses = lambda ctx: []
+    res = w.get("/api/web/search", params={"q": "Interne Kursinformationen", "sources": "wissen"}, headers=ck).json()
+    check(any(h["url"] == "https://example.org/geheim" for h in res.get("wissen", [])),
+          "offener Kurs mit Moodle-Zugang sichtbar (ohne Einschreibung)", str(res)[:300])
+    app.wissen.set_course(999999, "Offener Testkurs", False, "zuteilung")
+    sync = w.get("/api/web/sync", headers=ck).json()
+    check({"web", "oc", "moodle", "telegram", "altfragen", "mail"} <= set(sync) and sync["mail"]["address"] == USER,
+          "Sync-Uebersicht", str(sync)[:300])
+    r = w.post("/api/web/sync/refresh", json={"source": "moodle"}, headers=ck)
+    check(r.status_code == 403, "Aktualisieren ohne X-Studi abgelehnt")
+    # Sperre durch Betreiber wirkt sofort auf Web-Sitzungen
+    app.store.block(USER, "test")
+    check(w.get("/api/web/me", headers=ck).status_code == 401, "gesperrte Person: Web-Sitzung ungueltig")
+    app.store.unblock(USER)
+    r = w.post("/api/web/logout", headers={**ck, "X-Studi": "1"})
+    check(r.status_code == 200 and not [x for x in app.store.list_grants(USER) if x.kind == "web"],
+          "Abmelden loescht Web-Zugang")
+    check(w.get("/api/web/me", headers=ck).status_code == 401, "nach Abmelden: Cookie ungueltig")
+    blob = b"".join(Path(p).read_bytes() for p in Path(tmp).glob("state.db*"))
+    check(token.encode() not in blob, "Sitzungs-Token nicht im Klartext gespeichert")
+    cfg.enable_telegram = tg_before
+
 
 def main():
     seed()
@@ -423,6 +502,8 @@ def main():
     except BaseException:
         check(True, "gesperrte Person abgelehnt")
     app.store.unblock(USER)
+
+    web_test()
 
     # Alles loeschen
     r = p.post("/konto/delete", data={"csrf": csrf})

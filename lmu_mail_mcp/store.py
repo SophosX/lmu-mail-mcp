@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, student_id TEXT, up
 CREATE TABLE IF NOT EXISTS secrets (
     grant_id TEXT NOT NULL, name TEXT NOT NULL, blob BLOB NOT NULL, updated REAL NOT NULL,
     PRIMARY KEY (grant_id, name));
+CREATE TABLE IF NOT EXISTS user_keys (email TEXT PRIMARY KEY, salt BLOB NOT NULL, created REAL);
+CREATE TABLE IF NOT EXISTS user_secrets (email TEXT NOT NULL, name TEXT NOT NULL, blob BLOB NOT NULL, updated REAL,
+    PRIMARY KEY (email, name));
 CREATE TABLE IF NOT EXISTS flags (email TEXT NOT NULL, name TEXT NOT NULL, ts REAL NOT NULL,
     PRIMARY KEY (email, name));
 CREATE TABLE IF NOT EXISTS tg_accounts (
@@ -185,6 +188,8 @@ class Store:
             self._db.execute("DELETE FROM sessions WHERE email=?", (email,))
             self._db.execute("DELETE FROM profiles WHERE email=?", (email,))
             self._db.execute("DELETE FROM flags WHERE email=?", (email,))
+            self._db.execute("DELETE FROM user_secrets WHERE email=?", (email,))
+            self._db.execute("DELETE FROM user_keys WHERE email=?", (email,))
             self._db.execute("DELETE FROM tg_accounts WHERE email=?", (email,))
             self._db.execute("DELETE FROM tg_chats WHERE email=?", (email,))
             self._db.execute("DELETE FROM audit WHERE email=?", (email,))
@@ -286,6 +291,24 @@ class Store:
                 self._db.execute("INSERT INTO tg_chats VALUES (?,?,?,?,?,?,?,?)",
                                  (email.lower(), c["chat_id"], c["title"], c["kind"], c["peer_type"], c["raw_id"],
                                   c["access_hash"], time.time()))
+
+    # -- Personenbezogene Geheimnisse (siehe userkeys.py) ---------------------
+    def user_salt(self, email: str) -> bytes | None:
+        r = self._one("SELECT salt FROM user_keys WHERE email=?", (email.lower(),))
+        return r["salt"] if r else None
+
+    def set_user_salt(self, email: str, salt: bytes) -> None:
+        self._x("INSERT OR IGNORE INTO user_keys VALUES (?,?,?)", (email.lower(), salt, time.time()))
+
+    def get_user_secret(self, email: str, name: str) -> bytes | None:
+        r = self._one("SELECT blob FROM user_secrets WHERE email=? AND name=?", (email.lower(), name))
+        return r["blob"] if r else None
+
+    def set_user_secret(self, email: str, name: str, blob: bytes) -> None:
+        self._x("INSERT OR REPLACE INTO user_secrets VALUES (?,?,?,?)", (email.lower(), name, blob, time.time()))
+
+    def delete_user_secret(self, email: str, name: str) -> None:
+        self._x("DELETE FROM user_secrets WHERE email=? AND name=?", (email.lower(), name))
 
     def set_flag(self, email: str, name: str) -> None:
         self._x("INSERT OR REPLACE INTO flags VALUES (?,?,?)", (email.lower(), name, time.time()))

@@ -1,0 +1,242 @@
+"""JSON-API fuer die Web-Oberflaeche studi.alexanderfesl.com (Pfad /api/web/*).
+
+Login mit LMU-Mail + Passwort (gleiche Pruefung wie /connect) -> eigener Zugang (Grant kind "web") + Sitzungs-Token
+(kind "websession") im HttpOnly-Cookie. Das Token wickelt wie bei Bots den Datenschluessel ein: das LMU-Passwort ist nur
+waehrend einer Anfrage entschluesselbar. Schreibende Anfragen brauchen den Header X-Studi: 1 (CSRF-Schutz, zusaetzlich
+SameSite=Strict).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import time
+from typing import Any
+
+import anyio
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from . import crypto, userkeys
+from . import kalender as kal
+from . import mwn
+from .config import SCOPE_READ
+from .zugang import GrantCtx
+
+log = logging.getLogger("lmu_mail_mcp.webapi")
+COOKIE = "studi_session"
+SESSION_DAYS = 30
+NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status = status
+        self.msg = msg
+
+
+def _fmt_ts(ts: float | None) -> str | None:
+    return dt.datetime.fromtimestamp(ts, kal.TZ).strftime("%Y-%m-%d %H:%M") if ts else None
+
+
+class WebApi:
+    def __init__(self, app):
+        self.app = app
+        self.cfg = app.cfg
+        self.store = app.store
+
+    # ------------------------------------------------------------------ Hilfen
+    def _json(self, obj: Any, status: int = 200) -> JSONResponse:
+        return JSONResponse(obj, status_code=status, headers=NO_STORE)
+
+    def _session(self, request: Request):
+        tok = request.cookies.get(COOKIE)
+        if not tok:
+            raise ApiError(401, "Nicht angemeldet.")
+        row = self.store.lookup_token(tok, ("websession",))
+        if not row:
+            raise ApiError(401, "Sitzung abgelaufen. Bitte neu anmelden.")
+        g = self.store.get_grant(row["grant_id"])
+        if not g or self.store.is_blocked(g.email):
+            raise ApiError(401, "Zugang nicht mehr gueltig.")
+        try:
+            data_key, password = self.store.unlock_password(tok, "websession", g.id)
+        except Exception:
+            raise ApiError(401, "Sitzung ungueltig. Bitte neu anmelden.")
+        self.store.touch_grant(g.id)
+        ctx = GrantCtx(grant_id=g.id, email=g.email, label=g.label, data_key=data_key,
+                       login=g.email if g.profile == "student" else g.smtp_user, password=password)
+        return g, ctx
+
+    @staticmethod
+    def _csrf(request: Request) -> None:
+        if request.headers.get("x-studi") != "1":
+            raise ApiError(403, "Ungueltige Anfrage.")
+
+    def _wrap(self, fn):
+        async def handler(request: Request) -> Response:
+            try:
+                if request.method != "GET":
+                    self._csrf(request)
+                return await fn(request)
+            except ApiError as ex:
+                return self._json({"error": ex.msg}, ex.status)
+            except Exception:
+                log.exception("Web-API-Fehler %s", request.url.path)
+                return self._json({"error": "Interner Fehler."}, 500)
+        return handler
+
+    def routes(self) -> list[tuple[str, list[str], Any]]:
+        return [
+            ("/api/web/login", ["POST"], self._wrap(self.login)),
+            ("/api/web/logout", ["POST"], self._wrap(self.logout)),
+            ("/api/web/me", ["GET"], self._wrap(self.me)),
+            ("/api/web/search", ["GET"], self._wrap(self.search)),
+            ("/api/web/doc", ["GET"], self._wrap(self.doc)),
+            ("/api/web/sync", ["GET"], self._wrap(self.sync)),
+            ("/api/web/sync/refresh", ["POST"], self._wrap(self.refresh)),
+            ("/api/web/telegram/link", ["POST"], self._wrap(self.telegram_link)),
+        ]
+
+    # ------------------------------------------------------------------ Anmeldung
+    async def login(self, request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            raise ApiError(400, "Ungueltige Anfrage.")
+        email = str(body.get("email", "")).strip().lower()
+        password = str(body.get("password", ""))
+        acct, err = await self.app.web.check_login(request, email, "", password)
+        if err or not acct:
+            raise ApiError(429 if (err or "").startswith("Zu viele") else 401, err or "Anmeldung fehlgeschlagen.")
+        grant_id, data_key = self.store.create_grant(
+            email=acct["email"], profile=acct["profile"], imap_user=acct["imap_user"], smtp_user=acct["smtp_user"],
+            sender_name=acct["sender_name"], password=acct["password"], kind="web", client_id=None,
+            label="Web (studi)", scopes=[SCOPE_READ])
+        token = crypto.new_token("ws_")
+        expires = time.time() + SESSION_DAYS * 86400
+        self.store.add_token(token, grant_id, "websession", data_key, expires, {"scopes": [SCOPE_READ]})
+        self.store.audit(email=acct["email"], grant_id=grant_id, client="Web (studi)", action="web_login")
+        resp = self._json({"ok": True, "email": acct["email"]})
+        resp.set_cookie(COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True, secure=True, samesite="strict",
+                        path="/")
+        return resp
+
+    async def logout(self, request: Request) -> Response:
+        tok = request.cookies.get(COOKIE)
+        if tok:
+            row = self.store.lookup_token(tok, ("websession",))
+            if row:
+                self.store.delete_grant(row["grant_id"])
+        resp = self._json({"ok": True})
+        resp.delete_cookie(COOKIE, path="/")
+        return resp
+
+    async def me(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        name = (g.sender_name or g.email.split("@")[0].split(".")[-1]).strip()
+        return self._json({"email": g.email, "name": name, "oc_access": bool(self.store.get_flag(g.email, "oc_ok"))})
+
+    # ------------------------------------------------------------------ Suche
+    async def search(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        q = (request.query_params.get("q") or "").strip()
+        if len(q) < 2:
+            raise ApiError(400, "Bitte mindestens 2 Zeichen eingeben.")
+        srcs = {s for s in (request.query_params.get("sources") or "wissen,telegram").split(",")
+                if s in ("wissen", "telegram", "mail")}
+        limit = max(1, min(int(request.query_params.get("limit") or 10), 25))
+        out = await self.app.bundle_search(g, ctx, "Web (studi)", q, srcs, limit, best_passage=True)
+        return self._json(out)
+
+    async def doc(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        url = request.query_params.get("url") or ""
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: self.app.doc_live(ctx, url, request.query_params.get("search"), 120000))
+        except LookupError as ex:
+            raise ApiError(404, str(ex))
+        except PermissionError as ex:
+            raise ApiError(403, str(ex))
+        self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="web_doc", detail={"url": url[:100]})
+        return self._json(res)
+
+    # ------------------------------------------------------------------ Sync-Uebersicht
+    def _sync_status(self, g, ctx: GrantCtx) -> dict:
+        app, store, w = self.app, self.store, self.app.wissen
+        runs = w.runs()
+        stats = {(st["source"], st["scope"]): st for st in w.stats()}
+        # Web (oeffentlich)
+        pub = [st for (src, sc), st in stats.items() if sc == "public"]
+        web_last = max((runs.get(st["source"], {}).get("finished") or 0 for st in pub), default=0)
+        out = {"web": {"state": "ok" if pub else "leer", "documents": sum(st["docs"] for st in pub),
+                       "sources": len(pub), "last_update": _fmt_ts(web_last)}}
+        # OC
+        oc_ok = store.get_flag(g.email, "oc_ok")
+        oc_run = runs.get("oc-intern", {})
+        vpn_raw = userkeys.get(store, ctx, "vpn")
+        vpn_exp = mwn.VpnConfig.from_json(vpn_raw).expires if vpn_raw else None
+        cal_rows = [store.get_calendar(x.id) for x in store.list_grants(g.email)]
+        cal = max((r for r in cal_rows if r and r["last_fetch"]), key=lambda r: r["last_fetch"], default=None)
+        out["oc"] = {"state": "ok" if oc_ok else ("unbekannt" if not store.get_flag(g.email, "oc_checked") else "kein Zugang"),
+                     "info_pages": stats.get(("oc-intern", "oc"), {}).get("docs", 0) if oc_ok else 0,
+                     "last_update": _fmt_ts(oc_run.get("finished")),
+                     "calendar_events": cal["events"] if cal else None,
+                     "calendar_last_fetch": _fmt_ts(cal["last_fetch"]) if cal else None,
+                     "vpn_valid_until": _fmt_ts(vpn_exp)[:10] if vpn_exp else None}
+        # Moodle
+        try:
+            courses = app._user_courses(ctx)
+            own = {f"moodle:{c['course_id']}" for c in courses}
+            indexed = [c for c in courses if runs.get(f"moodle:{c['course_id']}", {}).get("finished")]
+            shared = [s for s in app._wissen_scopes(ctx, [], kick=False) if s.startswith("moodle:") and s not in own]
+            last = max((runs.get(f"moodle:{c['course_id']}", {}).get("finished") or 0 for c in courses), default=0)
+            out["moodle"] = {"state": "ok", "courses": len(courses), "indexed": len(indexed),
+                             "shared_open_courses": len(shared), "last_update": _fmt_ts(last)}
+        except Exception as ex:  # noqa: BLE001
+            out["moodle"] = {"state": "fehler", "detail": str(ex)[:120]}
+        # Telegram
+        tg = {"state": "nicht verbunden"}
+        if self.cfg.enable_telegram and app.tg.available():
+            key = app.tg.key_for(g.email, ctx.password, False)
+            acc = app.tg.account(g.email, key) if key else None
+            if acc:
+                tg = {"state": "ok", "account": acc["name"],
+                      "groups": [c["title"] for c in store.tg_chats(g.email)]}
+        out["telegram"] = tg
+        # Altfragen
+        scopes = app._wissen_scopes(ctx, [], kick=False)
+        subs = w.altfragen_subjects(scopes)
+        out["altfragen"] = {"state": "ok" if subs else "keine", "questions": sum(x["questions"] for x in subs),
+                            "subjects": len(subs)}
+        out["mail"] = {"state": "ok", "address": g.email}
+        return out
+
+    async def sync(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        return self._json(await anyio.to_thread.run_sync(lambda: self._sync_status(g, ctx)))
+
+    async def refresh(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        body = await request.json()
+        what = str(body.get("source", ""))
+        notes: list[str] = []
+        if what in ("moodle", "oc", "all"):
+            await anyio.to_thread.run_sync(lambda: self.app._wissen_scopes(ctx, notes, kick=True))
+        if what in ("calendar", "all") and self.cfg.enable_calendar:
+            try:
+                await anyio.to_thread.run_sync(lambda: self.app.calendar.events(ctx, refresh=True))
+                notes.append("Stundenplan aktualisiert.")
+            except mwn.MwnError as ex:
+                notes.append(f"Stundenplan: {ex}")
+        return self._json({"ok": True, "notes": notes or ["Alles ist aktuell."]})
+
+    async def telegram_link(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        if not (self.cfg.enable_telegram and self.app.tg.available()):
+            raise ApiError(503, "Telegram ist auf diesem Server nicht eingerichtet.")
+        key = await anyio.to_thread.run_sync(lambda: self.app.tg.key_for(g.email, ctx.password, True))
+        return self._json({"url": self.app.tg.create_link(g.email, key), "valid_minutes": 30})

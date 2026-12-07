@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 
-from . import crypto, mwn
+from . import crypto, mwn, userkeys
 from .mailbox import html_to_text
 from .oc import extract_document, filter_student_rows
 
@@ -91,14 +91,21 @@ class MoodleService:
 
     # ---- Token + Aufrufe
     def _token(self, ctx, renew: bool = False) -> str:
-        with self._locks[ctx.grant_id]:
+        with self._locks[ctx.email.lower()]:
             if not renew:
-                blob = self.store.get_secret(ctx.grant_id, "moodle")
+                tok = userkeys.get(self.store, ctx, "moodle")
+                if tok:
+                    return tok
+                blob = self.store.get_secret(ctx.grant_id, "moodle")     # Uebernahme pro Verbindung
                 if blob:
-                    return crypto.decrypt_blob(ctx.data_key, blob, ctx.grant_id, "moodle")
+                    try:
+                        tok = crypto.decrypt_blob(ctx.data_key, blob, ctx.grant_id, "moodle")
+                        userkeys.put(self.store, ctx, "moodle", tok)
+                        return tok
+                    except Exception:
+                        pass
             tok = acquire_token(self.base, ctx.login, ctx.password)
-            self.store.set_secret(ctx.grant_id, "moodle",
-                                  crypto.encrypt_blob(ctx.data_key, tok, ctx.grant_id, "moodle"))
+            userkeys.put(self.store, ctx, "moodle", tok)
             self._site.pop(ctx.grant_id, None)
             return tok
 

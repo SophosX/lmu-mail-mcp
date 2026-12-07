@@ -30,8 +30,10 @@ from . import moodle as mdl
 from .downloads import DownloadCache
 from . import telegram as tgm
 from .tgweb import TgWeb
+from .webapi import WebApi
 from . import wissen as wis
 from .hybrid import hybrid_search, vector_search
+from .hybrid import passage as hybrid_passage
 from . import oc as ocm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
@@ -41,6 +43,7 @@ from .store import Store
 from .web import Web
 
 log = logging.getLogger("lmu_mail_mcp")
+BEST_PASSAGE_MIN = 0.85   # e5-Aehnlichkeit; gemessen: unpassend <= 0.84, passend >= 0.852
 
 INSTRUCTIONS = """Access to the user's LMU (Ludwig-Maximilians-Universitaet Muenchen) university mailbox via IMAP/SMTP.
 
@@ -131,6 +134,7 @@ class App:
         self._jobs: set[str] = set()
         self._jobs_lock = threading.Lock()
         self._moodle_courses: dict[str, tuple[float, list]] = {}
+        self.webapi = WebApi(self)
         self.mcp = MCPServer(
             name="lmu-mail",
             title="LMU Mail",
@@ -403,6 +407,9 @@ class App:
             try:
                 courses = self._user_courses(ctx)
                 scopes += [f"moodle:{c['course_id']}" for c in courses]
+                # Offene Kurse (Selbsteinschreibung ohne Schluessel / Gast) darf jede/r mit Moodle-Zugang sehen
+                own = {c["course_id"] for c in courses}
+                scopes += [f"moodle:{cid}" for cid in self.wissen.open_courses() if cid not in own]
                 stale = [c for c in courses if wis.course_stale(self.wissen, c["course_id"], 6 * 3600)]
                 if kick and stale:
                     stale.sort(key=lambda c: c.get("last_access") or "", reverse=True)
@@ -554,6 +561,115 @@ class App:
             new = self.wissen.get(url)
             return new, ("unchanged" if new and new["hash"] == row["hash"] else ("updated" if new else "gone"))
         return row, "unreachable"
+
+    async def bundle_search(self, g, ctx: GrantCtx, client_label: str, query: str, srcs: set[str], limit: int,
+                            best_passage: bool = False) -> dict:
+        """Gebuendelte Suche (Bots: lmu_suche, Web: /api/web/search) - Web/OC/Moodle hybrid, Altfragen, Telegram, Mail."""
+        notes: list[str] = []
+        out: dict = {"query": query}
+
+        def wissen_part():
+            scopes = self._wissen_scopes(ctx, notes)
+            af_scopes = [x for x in scopes if x.startswith("altfragen:")]
+            scopes = [x for x in scopes if not x.startswith("altfragen:")]
+            top = vector_search(query, af_scopes, 1) if af_scopes else None
+            # Altfragen nur zeigen, wenn sie wirklich passen (gemessen: unpassend <= 0.85, passend >= 0.88)
+            if af_scopes and top and top[0]["score"] >= 0.87:
+                out["altfragen"] = [self._altfrage(h, short=True) for h in
+                                    self._altfragen_hybrid(query, af_scopes, None, 3)]
+                if out["altfragen"]:
+                    notes.append("Weitere Altfragen gezielt mit altfragen_suche (Filter nach Fach).")
+            raw, seen, psg = [], set(), {}
+            for h in hybrid_search(self.wissen, query, scopes, limit=limit * 2, passages=psg):
+                key = (h["title"], (h["snip"] or "")[:120])   # gleiche Seite unter zwei Adressen (…/ und …/index.html)
+                if key not in seen:
+                    seen.add(key)
+                    raw.append(h)
+            hits = self._verify_hits([self._hit(h) for h in raw[:limit]], query)
+            if best_passage:
+                # Bester Abschnitt: hoechstplatzierter Treffer mit passendem Vektor-Abschnitt (nicht bei frisch geaenderten)
+                for h in hits[:3]:
+                    p = psg.get(h["url"])
+                    if p and p[1] >= BEST_PASSAGE_MIN and not str(h.get("live_check", "")).startswith("geaendert"):
+                        out["best_passage"] = {"url": h["url"], "title": h["title"], "source": h["source"],
+                                               "text": hybrid_passage(p[0], query), "similarity": round(p[1], 3),
+                                               "last_checked": h.get("last_checked")}
+                        break
+            return hits
+        if "wissen" in srcs:
+            try:
+                out["wissen"] = await anyio.to_thread.run_sync(wissen_part)
+            except Exception as ex:  # noqa: BLE001
+                log.exception("lmu_suche wissen")
+                notes.append(f"Wissensbasis-Fehler: {type(ex).__name__}")
+        if "telegram" in srcs and self.cfg.enable_telegram and self.tg.available():
+            try:
+                key = await anyio.to_thread.run_sync(lambda: self.tg.key_for(ctx.email, ctx.password, False))
+                if key and self.tg.account(ctx.email, key) and self.store.tg_chats(ctx.email):
+                    res = await self.tg.search(ctx.email, key, query, None, min(limit, 10))
+                    out["telegram"] = [{"source": "Telegram", "chat": m["chat"], "chat_id": m["chat_id"],
+                                        "message_id": m["message_id"], "date": m["date"], "from": m.get("from"),
+                                        "text": (m.get("text") or "")[:500], "media": m.get("media"),
+                                        "open_with": {"tool": "telegram_get_messages",
+                                                      "args": {"chat_id": m["chat_id"],
+                                                               "before_message_id": m["message_id"] + 6,
+                                                               "limit": 12}}}
+                                       for m in res["messages"]]
+                else:
+                    notes.append("Telegram nicht verbunden oder keine Gruppen freigegeben (telegram_manage).")
+            except Exception as ex:  # noqa: BLE001
+                notes.append(f"Telegram-Suche fehlgeschlagen ({str(ex)[:80]}).")
+        if "mail" in srcs:
+            try:
+                acct = self._acct_for(g, ctx)
+                res = await anyio.to_thread.run_sync(lambda: self._imap(acct, lambda c: mb.search_messages(
+                    c, folder="INBOX", all_folders=True, text=query, from_addr=None, to_addr=None, subject=None,
+                    body=None, since=None, before=None, unread=None, flagged=None, limit=min(limit, 10))))
+                out["mail"] = res.get("messages", res) if isinstance(res, dict) else res
+            except Exception as ex:  # noqa: BLE001
+                notes.append(f"Mail-Suche fehlgeschlagen ({str(ex)[:80]}).")
+        if notes:
+            out["notes"] = notes
+        self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="lmu_suche",
+                         detail={"sources": sorted(srcs), "query_len": len(query)})
+        return out
+
+    def _acct_for(self, g, ctx: GrantCtx) -> mb.Account:
+        return mb.Account(grant_id=g.id, email=g.email, profile=PROFILES[g.profile], imap_user=g.imap_user,
+                          smtp_user=g.smtp_user, password=ctx.password, sender_name=g.sender_name)
+
+    def doc_live(self, ctx: GrantCtx, url: str, search: str | None, max_chars: int) -> dict:
+        """Dokument aus der Wissensbasis - Zugriff pruefen und LIVE bei der Quelle holen. Wirft LookupError/
+        PermissionError mit nutzerverstaendlicher Meldung."""
+        row = self.wissen.get(url)
+        if not row:
+            raise LookupError("Diese Adresse ist nicht in der Wissensbasis.")
+        if row["scope"] != "public":
+            if row["scope"] not in self._wissen_scopes(ctx, [], kick=False):
+                raise PermissionError("Kein Zugriff auf diese Quelle (nicht eingeschrieben bzw. kein OC-Zugang).")
+        try:
+            fresh, status = self._live_doc(ctx, row)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Live-Abruf %s: %s", url[:80], type(ex).__name__)
+            fresh, status = row, "unreachable"
+        if status == "gone":
+            raise LookupError("Diese Seite/Datei gibt es bei der Quelle nicht mehr (aus dem Index entfernt).")
+        row = fresh or row
+        text = row["text"] or ""
+        res = {"url": row["url"], "title": row["title"], "collection": row["source"], "type": row["kind"],
+               "scope": row["scope"], "document_date": row["modified"] or None,
+               "live_check": {"updated": "jetzt live geholt - Inhalt war geaendert",
+                              "unchanged": "jetzt live geprueft - unveraendert",
+                              "unreachable": "Quelle gerade nicht erreichbar - Inhalt vom Stand unten",
+                              "static": "Altfragen-Export (Stand des Imports, nicht live)"}[status],
+               "as_of": dt.datetime.fromtimestamp(row["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")}
+        if search:
+            words = search.lower().split()
+            res["matching_lines"] = [ln for ln in text.splitlines() if all(w in ln.lower() for w in words)][:200]
+        else:
+            res["text"] = text[:max_chars]
+            res["text_truncated"] = len(text) > max_chars
+        return res
 
     def _moodle_enabled(self) -> None:
         if not self.cfg.enable_moodle:
@@ -1330,66 +1446,8 @@ class App:
             deadlines, forms), login-protected OC info pages and the user's own Moodle courses, plus their
             allowed Telegram groups (and optionally mail). Use this FIRST for questions about studying medicine at
             LMU. Open hits with lmu_wissen_seite(url) or the given tool."""
-            srcs = set(sources or ["wissen", "telegram"])
             g, ctx, client_label = self._grant_ctx(SCOPE_READ)
-            notes: list[str] = []
-            out: dict = {"query": query}
-
-            def wissen_part():
-                scopes = self._wissen_scopes(ctx, notes)
-                af_scopes = [x for x in scopes if x.startswith("altfragen:")]
-                scopes = [x for x in scopes if not x.startswith("altfragen:")]
-                top = vector_search(query, af_scopes, 1) if af_scopes else None
-                # Altfragen nur zeigen, wenn sie wirklich passen (gemessen: unpassend <= 0.85, passend >= 0.88)
-                if af_scopes and top and top[0]["score"] >= 0.87:
-                    out["altfragen"] = [self._altfrage(h, short=True) for h in
-                                        self._altfragen_hybrid(query, af_scopes, None, 3)]
-                    if out["altfragen"]:
-                        notes.append("Weitere Altfragen gezielt mit altfragen_suche (Filter nach Fach).")
-                raw, seen = [], set()
-                for h in hybrid_search(self.wissen, query, scopes, limit=limit * 2):
-                    key = (h["title"], (h["snip"] or "")[:120])   # gleiche Seite unter zwei Adressen (…/ und …/index.html)
-                    if key not in seen:
-                        seen.add(key)
-                        raw.append(h)
-                hits = [self._hit(h) for h in raw[:limit]]
-                return self._verify_hits(hits, query)
-            if "wissen" in srcs:
-                try:
-                    out["wissen"] = await anyio.to_thread.run_sync(wissen_part)
-                except Exception as ex:  # noqa: BLE001
-                    log.exception("lmu_suche wissen")
-                    notes.append(f"Wissensbasis-Fehler: {type(ex).__name__}")
-            if "telegram" in srcs and self.cfg.enable_telegram and self.tg.available():
-                try:
-                    key = await anyio.to_thread.run_sync(lambda: self.tg.key_for(ctx.email, ctx.password, False))
-                    if key and self.tg.account(ctx.email, key) and self.store.tg_chats(ctx.email):
-                        res = await self.tg.search(ctx.email, key, query, None, min(limit, 10))
-                        out["telegram"] = [{"source": "Telegram", "chat": m["chat"], "chat_id": m["chat_id"],
-                                            "message_id": m["message_id"], "date": m["date"], "from": m.get("from"),
-                                            "text": (m.get("text") or "")[:500], "media": m.get("media"),
-                                            "open_with": {"tool": "telegram_get_messages",
-                                                          "args": {"chat_id": m["chat_id"],
-                                                                   "before_message_id": m["message_id"] + 6,
-                                                                   "limit": 12}}}
-                                           for m in res["messages"]]
-                    else:
-                        notes.append("Telegram nicht verbunden oder keine Gruppen freigegeben (telegram_manage).")
-                except Exception as ex:  # noqa: BLE001
-                    notes.append(f"Telegram-Suche fehlgeschlagen ({str(ex)[:80]}).")
-            if "mail" in srcs:
-                try:
-                    _tok, acct = self._account(SCOPE_READ)
-                    res = await anyio.to_thread.run_sync(lambda: self._imap(acct, lambda c: mb.search_messages(
-                        c, folder="INBOX", all_folders=True, text=query, from_addr=None, to_addr=None, subject=None,
-                        body=None, since=None, before=None, unread=None, flagged=None, limit=min(limit, 10))))
-                    out["mail"] = res.get("messages", res) if isinstance(res, dict) else res
-                except Exception as ex:  # noqa: BLE001
-                    notes.append(f"Mail-Suche fehlgeschlagen ({str(ex)[:80]}).")
-            if notes:
-                out["notes"] = notes
-            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="lmu_suche",
-                             detail={"sources": sorted(srcs), "query_len": len(query)})
+            out = await self.bundle_search(g, ctx, client_label, query, set(sources or ["wissen", "telegram"]), limit)
             return {"_security_notice": ocm.UNTRUSTED_NOTICE, **out}
 
         @mcp.tool(annotations=RO, structured_output=False)
@@ -1434,48 +1492,17 @@ class App:
         ) -> Any:
             """Full text of a page/PDF from the LMU knowledge base (as indexed, with date). Only sources the user
             may access (public, OC info if they have OC access, their own Moodle courses)."""
-            async def fn_wrap():
-                g, ctx, client_label = self._grant_ctx(SCOPE_READ)
-
-                def work():
-                    row = self.wissen.get(url)
-                    if not row:
-                        return None
-                    if row["scope"] != "public":
-                        allowed = self._wissen_scopes(ctx, [], kick=False)
-                        if row["scope"] not in allowed:
-                            raise ToolError("Kein Zugriff auf diese Quelle (nicht eingeschrieben bzw. kein OC-Zugang).")
-                    try:
-                        fresh, status = self._live_doc(ctx, row)
-                    except Exception as ex:  # noqa: BLE001
-                        log.warning("Live-Abruf %s: %s", url[:80], type(ex).__name__)
-                        fresh, status = row, "unreachable"
-                    if status == "gone":
-                        raise ToolError("Diese Seite/Datei gibt es bei der Quelle nicht mehr (aus dem Index entfernt).")
-                    row = fresh or row
-                    text = row["text"] or ""
-                    res = {"url": row["url"], "title": row["title"], "collection": row["source"], "type": row["kind"],
-                           "document_date": row["modified"] or None,
-                           "live_check": {"updated": "jetzt live geholt - Inhalt war geaendert",
-                                          "unchanged": "jetzt live geprueft - unveraendert",
-                                          "unreachable": "Quelle gerade nicht erreichbar - Inhalt vom Stand unten",
-                                          "static": "Altfragen-Export (Stand des Imports, nicht live)"}[status],
-                           "as_of": dt.datetime.fromtimestamp(row["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")}
-                    if search:
-                        words = search.lower().split()
-                        res["matching_lines"] = [ln for ln in text.splitlines() if all(w in ln.lower() for w in words)][:200]
-                    else:
-                        res["text"] = text[:max_chars]
-                        res["text_truncated"] = len(text) > max_chars
-                    return res
-                res = await anyio.to_thread.run_sync(work)
-                if res is None:
-                    raise ToolError("Diese Adresse ist nicht in der Wissensbasis. Fuer andere Seiten selbst im Web "
-                                    "suchen; Moodle-Dateien mit moodle_read_file, OC-Seiten mit oc_read_page.")
-                self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="lmu_wissen_seite",
-                                 detail={"url": url[:100]})
-                return {"_security_notice": ocm.UNTRUSTED_NOTICE, **res}
-            return await fn_wrap()
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+            try:
+                res = await anyio.to_thread.run_sync(lambda: self.doc_live(ctx, url, search, max_chars))
+            except LookupError as ex:
+                raise ToolError(f"{ex} Fuer andere Seiten selbst im Web suchen; Moodle-Dateien mit moodle_read_file, "
+                                "OC-Seiten mit oc_read_page.")
+            except PermissionError as ex:
+                raise ToolError(str(ex))
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="lmu_wissen_seite",
+                             detail={"url": url[:100]})
+            return {"_security_notice": ocm.UNTRUSTED_NOTICE, **res}
 
         @mcp.tool(annotations=RO, structured_output=False)
         async def lmu_wissen_quellen() -> Any:
@@ -1548,6 +1575,8 @@ class App:
         for name in ("restart", "phone", "code", "password", "chats", "unlink"):
             r(f"/tg/{{token}}/{name}", methods=["POST"], include_in_schema=False)(getattr(t, name))
         r("/konto/telegram", methods=["POST"], include_in_schema=False)(t.from_konto)
+        for path, methods, handler in self.webapi.routes():
+            r(path, methods=methods, include_in_schema=False)(handler)
 
     def http_app(self):
         return self.mcp.streamable_http_app(

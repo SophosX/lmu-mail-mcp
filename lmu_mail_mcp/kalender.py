@@ -21,7 +21,7 @@ import urllib.parse
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
-from . import crypto, mwn
+from . import crypto, mwn, userkeys
 
 log = logging.getLogger("lmu_mail_mcp.kalender")
 
@@ -210,7 +210,7 @@ class CalendarService:
         return out
 
     def events(self, ctx, refresh: bool = False) -> tuple[list[Event], float]:
-        with self.access.lock(ctx.grant_id):
+        with self.access.lock(ctx.email):
             c = self._cache.get(ctx.grant_id)
             age = time.time() - c.fetched if c else None
             if c and (age < self.ttl and not refresh or age < 120):
@@ -225,7 +225,13 @@ class CalendarService:
         if row and row["status"] == "kein OC-Zugang" and time.time() - (row["updated"] or 0) < NO_OC_RETRY_S:
             raise CalendarError("Fuer dieses LMU-Konto wurde kein OC-Stundenplan gefunden (Campusportal der "
                                 "Medizinischen Fakultaet). Naechster Versuch automatisch in einigen Stunden.")
-        feed = crypto.decrypt_blob(ctx.data_key, row["enc_feed"], gid, "feed") if row and row["enc_feed"] else None
+        feed = userkeys.get(self.store, ctx, "feed")
+        if not feed and row and row["enc_feed"]:          # Uebernahme aus dem Speicher pro Verbindung
+            try:
+                feed = crypto.decrypt_blob(ctx.data_key, row["enc_feed"], gid, "feed")
+                userkeys.put(self.store, ctx, "feed", feed)
+            except Exception:
+                feed = None
 
         def fetch(src: str) -> str:
             nonlocal feed
@@ -240,7 +246,8 @@ class CalendarService:
                                          detail="Kein iCal-Link im OC gefunden.")
                 raise CalendarError("Fuer dieses LMU-Konto wurde kein OC-Stundenplan gefunden "
                                     "(Campusportal der Medizinischen Fakultaet).")
-            self.store.save_calendar(gid, enc_feed=crypto.encrypt_blob(ctx.data_key, feed, gid, "feed"))
+            userkeys.put(self.store, ctx, "feed", feed)
+            self.store.save_calendar(gid, enc_feed=b"user")        # Merker: Link bekannt (liegt personenbezogen)
             return fetch_feed(src, feed)
 
         try:
