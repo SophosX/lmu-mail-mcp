@@ -42,7 +42,7 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
-export type AiStatus = { available: boolean; enabled: boolean; consent: boolean; used_today: number; limit: number };
+export type AiStatus = { available: boolean; enabled: boolean; consent: boolean; personal: boolean; used_today: number; limit: number };
 export type Me = { email: string; name: string; oc_access: boolean; ai: AiStatus };
 
 export type WissenHit = {
@@ -64,8 +64,16 @@ export type WissenHit = {
   upcoming_dates?: string[];
 };
 
+export type AiAction = { type: "ansehen" | "herunterladen" | "lernen" | "quiz" | "zusammenfassen" | "altfragen" | "oeffnen"; label: string; url?: string; title?: string; external?: boolean; topic?: string; scope?: string };
+export type AiActions = { actions: AiAction[]; followups: string[] };
+export type LearnResult = {
+  titel?: string; url: string; mode: string; cached: boolean;
+  karten?: { vorne: string; hinten: string }[];
+  fragen?: { frage: string; antworten: string[]; richtig: number; erklaerung?: string }[];
+  kernaussagen?: string[]; abschnitte?: { ueberschrift: string; punkte: string[] }[];
+};
 export type TimelineItem = { date: string; text: string; url: string; title: string; source: string };
-export type AiSource = { n: number; title: string; url: string; source: string; scope: string; outdated: string | null; external?: boolean };
+export type AiSource = { n: number; title: string; url: string; source: string; scope: string; outdated: string | null; external?: boolean; mail?: { folder: string; uid: number } | null };
 
 export type Altfrage = {
   subject: string | null;
@@ -127,9 +135,13 @@ export const api = {
   refresh: (source: string) =>
     req<{ ok: boolean; notes: string[] }>("/api/web/sync/refresh", { method: "POST", body: JSON.stringify({ source }) }),
   telegramLink: () => req<{ url: string; valid_minutes: number }>("/api/web/telegram/link", { method: "POST" }),
+  aiPersonal: (personal: boolean) =>
+    req<{ ok: boolean; ai: AiStatus }>("/api/web/ai/settings", { method: "POST", body: JSON.stringify({ personal }) }),
   aiSettings: (enabled: boolean) =>
     req<{ ok: boolean; ai: AiStatus }>("/api/web/ai/settings", { method: "POST", body: JSON.stringify({ enabled }) }),
   fileUrl: (url: string) => `/api/web/file?${new URLSearchParams({ url })}`,
+  zipUrl: (urls: string[]) => `/api/web/files.zip?${new URLSearchParams(urls.map((u) => ["url", u]))}`,
+  learn: (url: string, mode: string) => req<LearnResult>(`/api/web/learn?${new URLSearchParams({ url, mode })}`),
   attachmentUrl: (folder: string, uid: number, index: number) =>
     `/api/web/mail/attachment?${new URLSearchParams({ folder, uid: String(uid), index: String(index) })}`,
 };
@@ -137,13 +149,17 @@ export const api = {
 /** KI-Antwort als Datenstrom (Server-Sent Events ueber fetch, damit Fehlercodes lesbar sind). */
 export async function streamAnswer(
   q: string,
-  on: { sources: (s: AiSource[]) => void; source: (s: AiSource) => void; searching: () => void; delta: (t: string) => void; done: (d: { cached?: boolean; empty?: boolean }) => void; fail: (msg: string, status?: number) => void },
+  on: { sources: (s: AiSource[]) => void; source: (s: AiSource) => void; searching: () => void; actions: (a: AiActions) => void; tool?: (label: string, name: string) => void; toolDone?: (name: string, summary: string) => void; delta: (t: string) => void; done: (d: { cached?: boolean; empty?: boolean }) => void; fail: (msg: string, status?: number) => void },
   signal: AbortSignal,
+  history?: { q: string; a: string }[],
 ) {
   let r: Response | null = null;
   for (let attempt = 0; attempt <= 3; attempt++) {
     try {
-      r = await fetch(`/api/web/answer?${new URLSearchParams({ q })}`, { credentials: "same-origin", headers: { "X-Studi": "1" }, signal });
+      r = history?.length
+        ? await fetch("/api/web/answer", { method: "POST", credentials: "same-origin", signal,
+          headers: { "X-Studi": "1", "Content-Type": "application/json" }, body: JSON.stringify({ q, history }) })
+        : await fetch(`/api/web/answer?${new URLSearchParams({ q })}`, { credentials: "same-origin", headers: { "X-Studi": "1" }, signal });
       if (![502, 503, 504].includes(r.status) || r.headers.get("content-type")?.includes("json")) break;
     } catch (e) {
       if ((e as Error).name === "AbortError") return;
@@ -178,6 +194,9 @@ export async function streamAnswer(
         if (ev === "sources") on.sources(d);
         else if (ev === "source") on.source(d);
         else if (ev === "searching") on.searching();
+        else if (ev === "actions") on.actions(d);
+        else if (ev === "tool") on.tool?.(d.label, d.name);
+        else if (ev === "tool_done") on.toolDone?.(d.name, d.summary);
         else if (ev === "delta") on.delta(d.text);
         else if (ev === "done") on.done(d);
         else if (ev === "fail") on.fail(d.error);

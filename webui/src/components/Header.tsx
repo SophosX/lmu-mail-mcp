@@ -1,4 +1,4 @@
-import { LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
+import { Lock, LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, type Me } from "../lib/api";
 import { useLocation } from "../lib/router";
@@ -64,6 +64,13 @@ export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () 
                   className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-50 dark:text-zinc-300 dark:hover:bg-zinc-800">
                   <Sparkles className="h-4 w-4" /> KI-Antworten
                   <span className={cn("ml-auto rounded-full px-2 py-0.5 text-[11px] font-semibold", ai.enabled ? "bg-accent-100 text-accent-700 dark:bg-accent-500/20 dark:text-accent-300" : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800")}>{ai.enabled ? "an" : "aus"}</span>
+                </button>
+              )}
+              {ai.available && ai.enabled && (
+                <button onClick={async () => { const r = await api.aiPersonal(!ai.personal); setAi(r.ai); window.dispatchEvent(new CustomEvent("studi:ai", { detail: r.ai })); }}
+                  className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-50 dark:text-zinc-300 dark:hover:bg-zinc-800">
+                  <Lock className="h-4 w-4" /> KI nutzt Mail & Telegram
+                  <span className={cn("ml-auto rounded-full px-2 py-0.5 text-[11px] font-semibold", ai.personal ? "bg-accent-100 text-accent-700 dark:bg-accent-500/20 dark:text-accent-300" : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800")}>{ai.personal ? "an" : "aus"}</span>
                 </button>
               )}
               <button onClick={() => { toggleTheme(); setOpen(false); }}

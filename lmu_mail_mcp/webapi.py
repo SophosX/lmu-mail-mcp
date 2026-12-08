@@ -114,7 +114,9 @@ class WebApi:
             ("/api/web/mail", ["GET"], self._wrap(self.mail)),
             ("/api/web/mail/attachment", ["GET"], self._wrap(self.mail_attachment)),
             ("/api/web/file", ["GET"], self._wrap(self.file)),
-            ("/api/web/answer", ["GET"], self._wrap(self.answer)),
+            ("/api/web/files.zip", ["GET"], self._wrap(self.files_zip)),
+            ("/api/web/learn", ["GET"], self._wrap(self.learn)),
+            ("/api/web/answer", ["GET", "POST"], self._wrap(self.answer)),
             ("/api/web/ai/consent", ["POST"], self._wrap(self.ai_consent)),
             ("/api/web/ai/settings", ["POST"], self._wrap(self.ai_consent)),
             ("/api/web/sync", ["GET"], self._wrap(self.sync)),
@@ -166,6 +168,7 @@ class WebApi:
         used = self.store.ai_usage_since(email, _day_start())
         enabled = not self.store.get_flag(email, "ai_off")
         return {"available": self.app.ki.available(), "enabled": enabled, "consent": enabled,
+                "personal": not self.store.get_flag(email, "ai_no_personal"),
                 "used_today": used["answers"], "limit": self.cfg.ai_daily_limit}
 
     # ------------------------------------------------------------------ Suche
@@ -273,10 +276,135 @@ class WebApi:
                         headers={"Content-Disposition": _disposition(name), "Cache-Control": "private, no-store",
                                  "X-Content-Type-Options": "nosniff"})
 
+    @staticmethod
+    def _parse_actions(raw: str, sources: list[dict]) -> dict | None:
+        """KI-Vorschlaege pruefen: nur erlaubte Typen, nur existierende Quellen, kurze Texte."""
+        m = re.search(r"\{.*\}", raw or "", re.S)
+        if not m:
+            return None
+        try:
+            data = json.loads(m.group(0))
+        except ValueError:
+            return None
+        by_n = {s["n"] if "n" in s else i: s for i, s in enumerate(sources, 1)}
+        allowed = {"ansehen", "herunterladen", "lernen", "quiz", "zusammenfassen", "altfragen", "oeffnen"}
+        acts = []
+        for a in (data.get("aktionen") or [])[:5]:
+            if not isinstance(a, dict) or a.get("typ") not in allowed:
+                continue
+            label = str(a.get("label") or "")[:40].strip()
+            if a["typ"] == "altfragen":
+                acts.append({"type": "altfragen", "label": label or "Altfragen üben",
+                             "topic": str(a.get("thema") or "")[:60]})
+                continue
+            try:
+                src = by_n.get(int(a.get("quelle")))
+            except (TypeError, ValueError):
+                src = None
+            if not src:
+                continue
+            acts.append({"type": a["typ"], "label": label, "url": src["url"], "title": src["title"],
+                         "external": bool(src.get("external")), "scope": src.get("scope", "")})
+        follow = [str(x)[:120] for x in (data.get("folgefragen") or []) if isinstance(x, str)][:3]
+        return {"actions": acts, "followups": follow} if (acts or follow) else None
+
+    async def files_zip(self, request: Request) -> Response:
+        """Mehrere Dateien aus der Wissensbasis als ZIP (Moodle/OC ueber den eigenen Zugang, oeffentliche direkt)."""
+        import io
+        import urllib.request
+        import zipfile
+        g, ctx = self._session(request)
+        urls = list(dict.fromkeys(request.query_params.getlist("url")))[:25]
+        if not urls:
+            raise ApiError(400, "Keine Dateien ausgewaehlt.")
+
+        def build() -> tuple[bytes, int]:
+            buf, total, n = io.BytesIO(), 0, 0
+            names: set[str] = set()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for u in urls:
+                    try:
+                        res = self.app.file_for(ctx, u)
+                        if isinstance(res, str):     # oeffentlich: bekannte, gecrawlte Adresse direkt laden
+                            req = urllib.request.Request(res, headers={"User-Agent": "studi-download/1.0"})
+                            with urllib.request.urlopen(req, timeout=30) as r:
+                                data = r.read(60 * 1024 * 1024)
+                            name = urllib.parse.unquote(res.rsplit("/", 1)[-1].split("?")[0]) or "datei"
+                        else:
+                            name, _ctype, data = res
+                    except Exception as ex:  # noqa: BLE001
+                        log.warning("ZIP: %s uebersprungen (%s)", u[:80], type(ex).__name__)
+                        continue
+                    total += len(data)
+                    if total > 200 * 1024 * 1024:
+                        break
+                    base, k = re.sub(r"[\\/:*?\"<>|]", "_", name)[:120] or "datei", 1
+                    while base in names:
+                        k += 1
+                        base = f"{k}_{base}"
+                    names.add(base)
+                    z.writestr(base, data)
+                    n += 1
+            return buf.getvalue(), n
+        data, n = await anyio.to_thread.run_sync(build)
+        if not n:
+            raise ApiError(502, "Keine der Dateien konnte geladen werden.")
+        self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="web_files_zip", detail={"files": n})
+        return Response(data, media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="studi-dateien.zip"',
+                                 "Cache-Control": "private, no-store"})
+
+    async def learn(self, request: Request) -> Response:
+        """Lernkarten / Quiz / Zusammenfassung aus einem Dokument (KI, zwischengespeichert pro Dokument + Art)."""
+        g, ctx = self._session(request)
+        url = request.query_params.get("url") or ""
+        mode = request.query_params.get("mode") or "karten"
+        from . import ki as kim
+        if mode not in kim.LEARN_TASKS:
+            raise ApiError(400, "Unbekannte Lernart.")
+        if not self.app.ki.available():
+            raise ApiError(503, "KI ist noch nicht eingerichtet.")
+        if self.store.get_flag(g.email, "ai_off"):
+            raise ApiError(409, "KI-Funktionen sind ausgeschaltet (Kontomenue).")
+        try:
+            doc = await anyio.to_thread.run_sync(lambda: self.app.doc_live(ctx, url, None, 200000))
+        except LookupError as ex:
+            raise ApiError(404, str(ex))
+        except PermissionError as ex:
+            raise ApiError(403, str(ex))
+        text = doc.get("text") or ""
+        if len(text) < 200:
+            raise ApiError(422, "Aus diesem Dokument laesst sich kein Lernmaterial erstellen (zu wenig Text).")
+        import hashlib
+        key = "learn:" + hashlib.sha256((url + "|" + mode + "|" + text[:200000]).encode()).hexdigest()
+        cached = self.app.ki.cached(key)
+        if cached:
+            return self._json({**json.loads(cached), "url": url, "mode": mode, "cached": True})
+        if self.store.ai_usage_since(g.email, _day_start())["answers"] >= self.cfg.ai_daily_limit:
+            raise ApiError(429, f"Tageskontingent von {self.cfg.ai_daily_limit} KI-Aktionen erreicht.")
+        from .ranking import nice_title
+        try:
+            data, u = await kim.learn(self.app.ki, nice_title(doc["title"], doc.get("type", "")), text, mode)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Lernmaterial fehlgeschlagen: %s", type(ex).__name__)
+            raise ApiError(502, "Die KI konnte gerade kein Lernmaterial erstellen. Bitte nochmal versuchen.")
+        self.store.add_ai_usage(g.email, kind=f"learn:{mode}", model=self.cfg.ai_model, in_tokens=u["in"],
+                                out_tokens=u["out"], cache_read=0, cache_write=0, cost_usd=u["cost_usd"])
+        if not data:
+            raise ApiError(502, "Die KI-Antwort war unvollstaendig. Bitte nochmal versuchen.")
+        self.app.ki._cache[key] = (time.time() + 86400 * 6, json.dumps(data))   # Lernmaterial 7 Tage behalten
+        return self._json({**data, "url": url, "mode": mode, "cached": False})
+
     # ------------------------------------------------------------------ KI-Antwort
     async def ai_consent(self, request: Request) -> Response:
         g, _ctx = self._session(request)
         body = await request.json()
+        if "personal" in body:      # KI darf eigene Mails/Telegram lesen (Standard: ja)
+            if body["personal"]:
+                self.store.delete_flag(g.email, "ai_no_personal")
+            else:
+                self.store.set_flag(g.email, "ai_no_personal")
+            return self._json({"ok": True, "ai": self._ai_status(g.email)})
         on = bool(body.get("enabled", body.get("accept")))
         if on:
             self.store.delete_flag(g.email, "ai_off")
@@ -288,7 +416,15 @@ class WebApi:
 
     async def answer(self, request: Request) -> Response:
         g, ctx = self._session(request)
-        q = (request.query_params.get("q") or "").strip()[:300]
+        history: list[dict] = []
+        if request.method == "POST":      # Nachfrage: bisheriges Gespraech mitgeben
+            body = await request.json()
+            q = str(body.get("q") or "").strip()[:300]
+            for t in (body.get("history") or [])[-3:]:
+                if isinstance(t, dict) and t.get("q") and t.get("a"):
+                    history.append({"q": str(t["q"])[:300], "a": str(t["a"])[:1500]})
+        else:
+            q = (request.query_params.get("q") or "").strip()[:300]
         if len(q) < 2:
             raise ApiError(400, "Bitte eine Frage eingeben.")
         ki = self.app.ki
@@ -297,20 +433,32 @@ class WebApi:
         if self.store.get_flag(g.email, "ai_off"):
             raise ApiError(409, "KI-Antworten sind ausgeschaltet.")
         today = dt.datetime.now(kal.TZ).date()
-        sources, timeline = await anyio.to_thread.run_sync(lambda: self.app.answer_sources(ctx, q))
+        # Suche fuer Nachfragen mit der Ausgangsfrage anreichern ("und wo?" allein findet nichts)
+        search_q = (q + " " + history[0]["q"]) if history else q
+        from .ranking import PERSONAL
+        personal_q = bool(PERSONAL.search(q)) or bool(history and PERSONAL.search(history[0]["q"]))
+        use_personal = personal_q and not self.store.get_flag(g.email, "ai_no_personal")
+        sources, timeline = await anyio.to_thread.run_sync(
+            lambda: self.app.answer_sources(ctx, search_q, max_sources=4 if use_personal else 8))
+        if use_personal:   # eigene Mails/Telegram zuerst - die Frage dreht sich darum
+            sources = await self.app.personal_sources(g, ctx, search_q) + sources
         from . import ki as kim
-        key = ki.cache_key(q, sources, today)
+        key = ki.cache_key(q + "|" + json.dumps(history, ensure_ascii=False), sources, today)
         email, gid = g.email, g.id
 
         async def events():
             yield _sse("sources", [{"n": i, "title": s["title"], "url": s["url"], "source": s["source"],
-                                    "scope": s["scope"], "outdated": s["outdated"]} for i, s in enumerate(sources, 1)])
+                                    "scope": s["scope"], "outdated": s["outdated"], "mail": s.get("mail")}
+                                   for i, s in enumerate(sources, 1)])
             if not sources:
                 yield _sse("done", {"empty": True})
                 return
             hit = ki.cached(key)
             if hit:
                 yield _sse("delta", {"text": hit})
+                acts = json.loads(ki.cached(key + ":a") or "{}")
+                if acts:
+                    yield _sse("actions", acts)
                 self.store.add_ai_usage(email, kind="answer", model=self.cfg.ai_model, in_tokens=0, out_tokens=0,
                                         cache_read=0, cache_write=0, cost_usd=0.0, cached=True)
                 yield _sse("done", {"cached": True})
@@ -319,20 +467,49 @@ class WebApi:
                 yield _sse("fail", {"error": f"Tageskontingent von {self.cfg.ai_daily_limit} KI-Antworten erreicht "
                                               f"- die normale Suche funktioniert weiter."})
                 return
-            prompt = kim.build_prompt(q, sources, timeline, today)
+            prompt = kim.build_prompt(q, sources, timeline, today, history)
             text = []
             web_sources: list[dict] = []
+            tail = {"buf": "", "hold": False, "actions": ""}
+
+            def visible(chunk: str) -> str:
+                """Text bis zur Aktionen-Zeile durchlassen; ab '<<<' zurueckhalten (wird JSON fuer Knoepfe)."""
+                if tail["hold"]:
+                    tail["actions"] += chunk
+                    return ""
+                tail["buf"] += chunk
+                i = tail["buf"].find("<<<")
+                if i >= 0:
+                    out, tail["actions"], tail["hold"] = tail["buf"][:i], tail["buf"][i:], True
+                    tail["buf"] = ""
+                    return out
+                k = len(tail["buf"]) - (2 if tail["buf"].endswith("<<") else 1 if tail["buf"].endswith("<") else 0)
+                out, tail["buf"] = tail["buf"][:k], tail["buf"][k:]
+                return out
             try:
-                async for ev in ki.stream(prompt, first_web_n=len(sources) + 1, web=self.cfg.ai_web_search):
+                # mit privaten Inhalten keine Web-Suche (eine praeparierte Mail koennte sonst Daten hinausschleusen)
+                from .ranking import PERSONAL_DATA
+                web_ok = (self.cfg.ai_web_search and not any(s["scope"] in ("mail", "telegram") for s in sources)
+                          and not personal_q and not PERSONAL_DATA.search(q))
+                from .ki_tools import ToolRunner
+                runner = ToolRunner(self.app, g, ctx)
+                async for ev in ki.stream(prompt, first_web_n=len(sources) + 1, web=web_ok, runner=runner):
                     if ev["type"] == "delta":
-                        text.append(ev["text"])
-                        yield _sse("delta", {"text": ev["text"]})
+                        vis = visible(ev["text"])
+                        if vis:
+                            text.append(vis)
+                            yield _sse("delta", {"text": vis})
                     elif ev["type"] == "searching":
                         yield _sse("searching", {})
+                    elif ev["type"] == "tool":
+                        yield _sse("tool", {"name": ev["name"], "label": ev["label"]})
+                    elif ev["type"] == "tool_done":
+                        yield _sse("tool_done", {"name": ev["name"], "summary": ev["summary"]})
                     elif ev["type"] == "web_source":
                         from .ranking import nice_title
                         row = self.app.wissen.get(ev["url"])      # schon in unserer Wissensbasis? -> eigene Ansicht
-                        src = {"n": ev["n"], "url": ev["url"], "source": "Web-Suche", "scope": "web", "outdated": None,
+                        src = {"n": ev["n"], "url": ev["url"], "scope": "web", "outdated": None,
+                               "source": "Wissensbasis" if row else "Web-Suche",
                                "title": nice_title(row["title"], row["kind"]) if row else nice_title(ev["title"]),
                                "external": not (row and row["scope"] == "public")}
                         web_sources.append(src)
@@ -345,20 +522,32 @@ class WebApi:
                         if ev["stop_reason"] == "refusal":
                             yield _sse("fail", {"error": "Darauf kann die KI hier nicht antworten."})
                             return
+                        if tail["buf"] and not tail["hold"]:
+                            text.append(tail["buf"])
+                            yield _sse("delta", {"text": tail["buf"]})
+                        acts = self._parse_actions(tail["actions"], sources + web_sources)
+                        if acts and not any(x.startswith("altfragen:") for x in
+                                            self.app._wissen_scopes(ctx, [], kick=False)):
+                            acts["actions"] = [a for a in acts["actions"] if a["type"] != "altfragen"]
+                        if acts:
+                            yield _sse("actions", acts)
                         full = "".join(text).strip()
-                        if full and not web_sources:      # Antworten mit Web-Treffern nicht aus dem Cache (Nummern)
+                        # nicht zwischenspeichern: mit Web-/Dokument-Belegen (Nummern) oder persoenlichen Daten
+                        if full and not web_sources and not runner.used:
                             ki.remember(key, full)
+                            ki.remember(key + ":a", json.dumps(acts or {}))
                             # Lernsignal (anonym): welche der gezeigten Quellen hat die KI wirklich zitiert?
                             nums = {int(n) for n in re.findall(r"\[(\d+)\]", full)}
                             cited = [s["url"] for i, s in enumerate(sources, 1) if i in nums]
                             try:
                                 from .ranking import term_key
-                                self.app.wissen.record_signals(term_key(q), [s["url"] for s in sources], cited)
+                                know = [s["url"] for s in sources if s["scope"] not in ("mail", "telegram")]
+                                self.app.wissen.record_signals(term_key(q), know, [u for u in cited if u in know])
                             except Exception:  # noqa: BLE001
                                 log.warning("Lernsignal nicht gespeichert")
                         yield _sse("done", {"cached": False})
             except Exception as ex:  # noqa: BLE001
-                log.warning("KI-Antwort fehlgeschlagen: %s", type(ex).__name__)
+                log.warning("KI-Antwort fehlgeschlagen: %s %s", type(ex).__name__, str(ex)[:300])
                 yield _sse("fail", {"error": "Die KI-Antwort ist gerade nicht verfuegbar. Die Treffer unten gelten "
                                               "trotzdem."})
             self.store.audit(email=email, grant_id=gid, client="Web (studi)", action="ai_answer",

@@ -14,6 +14,8 @@ export const SOURCES: Record<SourceKey, { label: string; icon: typeof Globe; tin
 
 export function sourceKey(source: string, scope?: string): SourceKey {
   const s = (scope || source).toLowerCase();
+  if (s === "mail") return "mail";
+  if (s === "telegram") return "telegram";
   if (s.startsWith("moodle")) return "moodle";
   if (s === "oc" || s.startsWith("oc")) return "oc";
   if (s.startsWith("altfragen")) return "altfragen";

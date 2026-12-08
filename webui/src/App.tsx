@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type Me } from "./lib/api";
 import { navigate, useLocation } from "./lib/router";
 import { DocumentPage } from "./pages/Document";
+import { LearnPage } from "./pages/Learn";
 import { Login } from "./pages/Login";
 import { MailPage } from "./pages/Mail";
 import { SearchPage } from "./pages/Search";
@@ -38,6 +39,7 @@ export default function App() {
     case "/dokument": return <DocumentPage {...props} />;
     case "/mail": return <MailPage {...props} />;
     case "/quellen": return <SourcesPage {...props} />;
+    case "/lernen": return <LearnPage {...props} />;
     default: return <SearchPage {...props} setMe={setMeSafe} />;
   }
 }

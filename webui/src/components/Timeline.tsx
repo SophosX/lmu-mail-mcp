@@ -1,4 +1,5 @@
-import { CalendarClock } from "lucide-react";
+import { CalendarClock, CalendarPlus } from "lucide-react";
+import { downloadIcs } from "../lib/ics";
 import type { TimelineItem } from "../lib/api";
 import { docHref } from "./Results";
 import { Link } from "./ui/link";
@@ -40,6 +41,9 @@ export function Timeline({ items, q, compact }: { items: TimelineItem[]; q: stri
                   <span className="font-medium text-emerald-600 dark:text-emerald-400">{rel(d)}</span>
                   <span>·</span>
                   <Link to={docHref(it.url, q)} className="truncate hover:text-zinc-700 hover:underline dark:hover:text-zinc-200">{it.title.split(" › ").pop()}</Link>
+                  <span>·</span>
+                  <button onClick={() => downloadIcs(it.date, it.text.slice(0, 90), it.text, it.url)} title="In Kalender eintragen (.ics)"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 hover:text-zinc-700 dark:hover:text-zinc-200"><CalendarPlus className="h-3 w-3" />Kalender</button>
                 </div>
               </div>
             </li>

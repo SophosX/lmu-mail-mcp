@@ -8,3 +8,4 @@ webui/node_modules/
 .venv-pw/
 webui/*.tsbuildinfo
 .diag/
+.venv-rerank/

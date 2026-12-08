@@ -66,8 +66,8 @@ export function Login({ onLogin }: { onLogin: () => void }) {
 
         <ul className="mt-6 space-y-2.5 px-2 text-[13px] leading-snug text-zinc-500 dark:text-zinc-400">
           <li className="flex gap-2.5"><Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />Dein Passwort wird verschlüsselt gespeichert und nur während deiner Anfragen genutzt.</li>
-          <li className="flex gap-2.5"><EyeOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />Deine Mails und Telegram-Gruppen siehst nur du. Geteilt werden nur Inhalte, die alle Medizinstudierenden ohnehin sehen dürfen.</li>
-          <li className="flex gap-2.5"><Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />Antworten schreibt eine KI (Claude von Anthropic) aus den gefundenen Quellen – dafür gehen deine Frage und Quellen-Ausschnitte an Anthropic, Mails und Telegram nie. Abschaltbar im Kontomenü.</li>
+          <li className="flex gap-2.5"><EyeOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />Deine Mails, Noten und Telegram-Gruppen siehst nur du. Geteilt werden nur Inhalte, die alle Medizinstudierenden ohnehin sehen dürfen.</li>
+          <li className="flex gap-2.5"><Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />Antworten schreibt eine KI (Claude von Anthropic). Dafür gehen deine Frage, passende Quellen-Ausschnitte und – bei persönlichen Fragen – die nötigen eigenen Daten (z. B. Noten, Termine, passende Mails) an Anthropic. Abschaltbar im Kontomenü.</li>
           <li className="flex gap-2.5"><Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />Studentisches Projekt – kein offizielles Angebot der LMU.</li>
         </ul>
       </main>

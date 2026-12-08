@@ -65,7 +65,7 @@ export function HitItem({ h, terms, q, cited }: { h: WissenHit; terms: string[];
       </div>
       {h.downloadable && (
         <a href={api.fileUrl(h.url)} title="Herunterladen" onClick={(e) => e.stopPropagation()}
-          className="relative z-10 mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 opacity-70 transition hover:bg-white hover:text-zinc-800 hover:shadow-sm group-hover:opacity-100 dark:hover:bg-zinc-800 dark:hover:text-zinc-100">
+          className="relative z-10 mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-white text-zinc-500 transition hover:border-zinc-300 hover:text-zinc-900 hover:shadow-sm dark:border-zinc-800 dark:bg-zinc-900 dark:hover:text-zinc-100">
           <Download className="h-4 w-4" />
         </a>
       )}

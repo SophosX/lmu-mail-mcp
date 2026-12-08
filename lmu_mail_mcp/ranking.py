@@ -34,6 +34,23 @@ def own_groups(query: str) -> list[list[str]]:
     return out
 
 
+_MAIL_META = re.compile(r"^(e?-?mails?|nachricht\w*|geschickt|geschrieben|schrieb\w*|schick\w*|gesendet|sendet\w*|"
+                        r"k(ue|ü)rzlich|letzte\w*|neueste\w*|neulich|zuletzt|heute|gestern|postfach|inbox|telegram|"
+                        r"gruppe\w*|chat\w*|steht|stand|wegen|bezueglich|bezüglich)$", re.I)
+PERSONAL = re.compile(r"\b(e-?mails?|mail|postfach|nachricht\w*|geschrieben|geschickt|schrieb|telegram|gruppe|chat|"
+                      r"whatsapp|hat mir|mir geschickt|an mich)\b", re.I)
+# persoenliche Daten im Spiel (Noten, eigener Stundenplan, eigene Kurse ...) -> keine Web-Suche anbieten
+PERSONAL_DATA = re.compile(r"\b(mein\w*|mir|mich|ich|habe ich|hab ich|noten?|ergebnis\w*|bestanden|punkte|"
+                           r"stundenplan|kalender|gebucht\w*|meine kurse)\b", re.I)
+
+
+def mail_groups(query: str) -> list[list[str]]:
+    """Fuer die Mail-Suche: eigene Woerter ohne Meta-Woerter ("Mail", "geschickt", "kuerzlich" ...).
+    "Was hat der Mohammed kuerzlich per Mail geschickt?" -> [["mohammed"]] (TEXT durchsucht auch den Absender)."""
+    groups = [g for g in own_groups(query) if not all(_MAIL_META.match(_fold(a)) or _MAIL_META.match(a) for a in g)]
+    return groups or own_groups(query)
+
+
 def term_key(query: str) -> str:
     """Stabiler, anonymer Schluessel einer Frage: erste Variante je Begriffsgruppe, sortiert ("anmeld|physikum")."""
     return "|".join(sorted({_fold(g[0]) for g in own_groups(query) if g}))

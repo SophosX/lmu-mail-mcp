@@ -630,7 +630,7 @@ class App:
             try:
                 acct = self._acct_for(g, ctx)
                 # Natuerliche Frage -> Stichwort-Gruppen (Stamm, Synonyme) statt woertlicher Volltextsuche
-                groups = ranking.own_groups(query) or [[query]]
+                groups = ranking.mail_groups(query) or [[query]]
                 res = await anyio.to_thread.run_sync(lambda: self._imap(acct, lambda c: mb.search_messages(
                     c, folder="INBOX", all_folders=True, text=None, from_addr=None, to_addr=None, subject=None,
                     body=None, since=None, before=None, unread=None, flagged=None, limit=min(limit, 10),
@@ -676,6 +676,55 @@ class App:
                             "outdated": r["_akt"]["note"], "excerpt": kim.excerpt(text, terms, chunk, limit=2000)})
         timeline = [{"date": it["date"].isoformat(), "text": it["text"], "url": it["url"]} for it in res["timeline"]]
         return sources, timeline
+
+    async def personal_sources(self, g, ctx: GrantCtx, query: str, max_mails: int = 4) -> list[dict]:
+        """Eigene Mails (und Telegram) als KI-Quellen - nur fuer die Person selbst, nur bei persoenlichen Fragen."""
+        out: list[dict] = []
+        groups = ranking.mail_groups(query)
+        if groups:
+            acct = self._acct_for(g, ctx)
+
+            def fetch(c):
+                res = mb.search_messages(c, folder="INBOX", all_folders=True, text=None, from_addr=None, to_addr=None,
+                                         subject=None, body=None, since=None, before=None, unread=None, flagged=None,
+                                         limit=max_mails, text_groups=groups)
+                mails = []
+                for m in res.get("messages", [])[:max_mails]:
+                    try:
+                        full = mb.read_message(c, m["folder"], m["uid"], False, 2500, False)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    mails.append((m, full))
+                return mails
+            try:
+                mails = await anyio.to_thread.run_sync(lambda: self._imap(acct, fetch))
+            except Exception as ex:  # noqa: BLE001
+                log.warning("KI: Mail-Suche fehlgeschlagen (%s)", type(ex).__name__)
+                mails = []
+            for m, full in mails:
+                body = re.sub(r"\n\s*\n+", "\n", full.get("body") or "").strip()
+                out.append({"url": f"mail:{m['folder']}:{m['uid']}", "title": m.get("subject") or "(ohne Betreff)",
+                            "origin": f"Deine Mail von {m.get('from')}, {str(m.get('date'))[:16]}",
+                            "source": "Deine Mail", "scope": "mail", "outdated": None,
+                            "mail": {"folder": m["folder"], "uid": m["uid"]},
+                            "excerpt": f"Von: {m.get('from')}\nAn: {full.get('to')}\nDatum: {m.get('date')}\n"
+                                       f"Betreff: {m.get('subject')}\n\n{body[:2000]}"})
+        if self.cfg.enable_telegram and self.tg.available() and re.search(r"telegram|gruppe|chat", query, re.I):
+            try:
+                key = await anyio.to_thread.run_sync(lambda: self.tg.key_for(ctx.email, ctx.password, False))
+                if key and self.tg.account(ctx.email, key) and self.store.tg_chats(ctx.email):
+                    words = " ".join(a for grp in groups for a in grp[:1]) or query
+                    res = await self.tg.search(ctx.email, key, words, None, 8)
+                    msgs = res.get("messages", [])
+                    if msgs:
+                        txt = "\n".join(f"[{m['date'][:16]}] {m['chat']} - {m.get('from') or '?'}: "
+                                         f"{(m.get('text') or '')[:400]}" for m in msgs)
+                        out.append({"url": "telegram:search", "title": "Deine Telegram-Gruppen",
+                                    "origin": "Telegram (nur deine freigegebenen Gruppen)", "source": "Telegram",
+                                    "scope": "telegram", "outdated": None, "excerpt": txt[:3000]})
+            except Exception as ex:  # noqa: BLE001
+                log.warning("KI: Telegram-Suche fehlgeschlagen (%s)", type(ex).__name__)
+        return out
 
     def file_for(self, ctx: GrantCtx, url: str) -> tuple[str, str, bytes] | str:
         """Datei aus der Wissensbasis fuer den Download: (Name, Typ, Bytes) oder eine URL zum Weiterleiten

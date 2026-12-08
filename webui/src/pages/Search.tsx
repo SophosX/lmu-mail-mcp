@@ -1,14 +1,15 @@
-import { ArrowRight, ChevronDown, Info, Lock, Mail, MessageCircle, Sparkles } from "lucide-react";
+import { ArrowRight, ChevronDown, Download, Eye, FileArchive, FileText, Info, Layers, Lock, Mail, MessageCircle, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Header } from "../components/Header";
 import { Logo } from "../components/Logo";
 import { AiAnswer } from "../components/AiAnswer";
-import { AltfrageCard, HitItem, MailItem, SkeletonResults, TelegramItem } from "../components/Results";
+import { ActionBar, learnHref } from "../components/ActionBar";
+import { AltfrageCard, docHref, HitItem, MailItem, SkeletonResults, TelegramItem } from "../components/Results";
 import { Timeline } from "../components/Timeline";
 import { SearchBox } from "../components/SearchBox";
 import { SOURCES, SourceIcon, sourceKey, type SourceKey } from "../components/SourceIcon";
 import { Link } from "../components/ui/link";
-import { api, ApiError, type Me, type SearchResult, type SyncStatus, type WissenHit } from "../lib/api";
+import { api, ApiError, type AiActions, type Me, type SearchResult, type SyncStatus, type WissenHit } from "../lib/api";
 import { navigate, useLocation } from "../lib/router";
 import { cn, queryTerms } from "../lib/utils";
 
@@ -16,6 +17,10 @@ const EXAMPLES = ["Wann muss ich mich zurückmelden?", "Anmeldung Physikum", "Fa
   "Präparierbesteck", "Krankmeldung bei Prüfung"];
 
 type Filter = "alle" | SourceKey;
+
+// Zwischenspeicher fuer Zurueck-Navigation: gleiche Suche innerhalb von 15 min ohne neue Anfrage
+const resultCache = new Map<string, { res: SearchResult; mail: SearchResult["mail"] | null; t: number }>();
+const isFresh = (t: number) => Date.now() - t < 15 * 60 * 1000;
 
 export function SearchPage({ me, onLogout }: { me: Me; setMe?: (m: Me) => void; onLogout: () => void }) {
   const { params } = useLocation();
@@ -101,18 +106,32 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
   const [more, setMore] = useState(false);
   const [showOld, setShowOld] = useState(false);
   const [cited, setCited] = useState<string[]>([]);
+  const [acts, setActs] = useState<AiActions | null>(null);
+  const [personalAi, setPersonalAi] = useState(false);
+  const [showPages, setShowPages] = useState(false);
   const localTerms = useMemo(() => queryTerms(q), [q]);
   const terms = res?.terms?.length ? res.terms : localTerms;
 
   useEffect(() => {
-    const ac = new AbortController();
-    setRes(null); setMail(null); setErr(null); setBusy(true); setMore(false); setShowOld(false); setCited([]);
     document.title = `${q} – studi.`;
+    setMore(false); setShowOld(false); setErr(null);
+    const hit = resultCache.get(q);
+    if (hit && isFresh(hit.t)) {
+      setRes(hit.res); setMail(hit.mail); setBusy(false);
+      return () => { document.title = "studi. – Suche fürs Medizinstudium"; };
+    }
+    const ac = new AbortController();
+    setRes(null); setMail(null); setBusy(true); setCited([]); setShowPages(false);
     api.search(q, "wissen,telegram", ac.signal)
-      .then(setRes)
+      .then((r) => { setRes(r); resultCache.set(q, { res: r, mail: resultCache.get(q)?.mail ?? null, t: Date.now() }); })
       .catch((e) => { if (e.name !== "AbortError") setErr(e instanceof ApiError ? e.message : "Suche fehlgeschlagen."); })
       .finally(() => { if (!ac.signal.aborted) setBusy(false); });
-    api.search(q, "mail", ac.signal).then((r) => setMail(r.mail ?? [])).catch(() => setMail([]));
+    api.search(q, "mail", ac.signal).then((r) => {
+      const m = r.mail ?? [];
+      setMail(m);
+      const c = resultCache.get(q);
+      if (c) c.mail = m;
+    }).catch(() => setMail([]));
     return () => { ac.abort(); document.title = "studi. – Suche fürs Medizinstudium"; };
   }, [q]);
 
@@ -131,6 +150,8 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
   const old = list.filter((h) => h.possibly_outdated);
   const shown = more ? fresh : fresh.slice(0, 7);
   const live = wissen.some((h) => h.live_check);
+  const fileIntent = /folie|skript|pdf|unterlag|vorlesung|seminar|pr(ä|ae)sentation|handout|material|slides|datei|download|mitschrift|zusammenfassung|protokoll|lernzettel|übungsbl|uebungsbl|leitfaden|formular|antrag|merkblatt/i.test(q);
+  const files = wissen.filter((h) => h.downloadable && !h.possibly_outdated);
   const personal = (res?.telegram?.length ?? 0) + (mail?.length ?? 0) > 0;
 
   const Personal = () => (
@@ -178,12 +199,56 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
 
       <main className="mx-auto grid max-w-6xl gap-12 px-4 pb-24 pt-7 sm:px-6 lg:grid-cols-[minmax(0,1fr)_290px]">
         <div className="min-w-0 max-w-[680px]">
-          {filter === "alle" && <AiAnswer q={q} ai={me.ai} onCited={setCited} />}
+          {filter === "alle" && (
+            <AiAnswer q={q} ai={me.ai} onCited={setCited} onActions={setActs} onPersonal={setPersonalAi}
+              footer={res ? <ActionBar acts={acts} q={q} timeline={res.timeline ?? []} files={fileIntent ? files : []} aiOn /> : null} />
+          )}
+          {filter === "alle" && res && !(me.ai.available && me.ai.enabled) && (
+            <div className="mb-7"><ActionBar acts={null} q={q} timeline={res.timeline ?? []} files={fileIntent ? files : []} aiOn={false} /></div>
+          )}
+          {filter === "alle" && fileIntent && files.length > 0 && (
+            <section className="mb-8 rounded-2xl border border-zinc-200/80 p-4 dark:border-zinc-800">
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <h2 className="flex items-center gap-2 text-[15px] font-semibold"><FileText className="h-4 w-4 text-zinc-400" /> Dateien</h2>
+                {files.length >= 2 && (
+                  <a href={api.zipUrl(files.slice(0, 25).map((f) => f.url))} className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-700 dark:bg-white dark:text-zinc-900">
+                    <FileArchive className="h-3.5 w-3.5" /> Alle herunterladen
+                  </a>
+                )}
+              </div>
+              <ul className="divide-y divide-zinc-100 dark:divide-zinc-900">
+                {files.slice(0, 8).map((f) => {
+                  const segs = f.title.split(" › ");
+                  return (
+                    <li key={f.url} className="flex items-center gap-3 py-2.5">
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-50 text-[10px] font-bold text-rose-600 dark:bg-rose-500/10 dark:text-rose-400">PDF</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-medium">{(f.display_title || f.title).split(" › ").pop()}</div>
+                        <div className="truncate text-xs text-zinc-400">{segs.length > 1 ? segs.slice(0, -1).join(" › ") : f.collection}</div>
+                      </div>
+                      <div className="flex shrink-0 gap-1">
+                        <a href={docHref(f.url, q)} onClick={(e) => { e.preventDefault(); navigate(docHref(f.url, q)); }} title="Ansehen" className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-white"><Eye className="h-4 w-4" /></a>
+                        {me.ai.available && me.ai.enabled && (
+                          <a href={learnHref(f.url, "karten")} onClick={(e) => { e.preventDefault(); navigate(learnHref(f.url, "karten")); }} title="Lernen (Karten & Quiz)" className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-white"><Layers className="h-4 w-4" /></a>
+                        )}
+                        <a href={api.fileUrl(f.url)} title="Herunterladen" className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-white"><Download className="h-4 w-4" /></a>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
           {filter === "alle" && (res?.timeline?.length ?? 0) > 0 && <Timeline items={res!.timeline!} q={q} compact={me.ai.available && me.ai.enabled} />}
           {err && <div className="rounded-2xl bg-rose-50 p-4 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300">{err}</div>}
           {!res && !err && <SkeletonResults />}
 
-          {res && list.length > 0 && (
+          {res && list.length > 0 && filter === "alle" && personalAi && !showPages && (
+            <button onClick={() => setShowPages(true)} className="flex w-full cursor-pointer items-center justify-between rounded-2xl border border-dashed border-zinc-200 px-4 py-3 text-sm text-zinc-500 transition hover:border-zinc-300 hover:text-zinc-800 dark:border-zinc-800 dark:hover:text-zinc-200">
+              <span>Gefundene Seiten anzeigen ({list.length})</span><ChevronDown className="h-4 w-4" />
+            </button>
+          )}
+          {res && list.length > 0 && !(filter === "alle" && personalAi && !showPages) && (
             <section>
               <div className="mb-1 flex items-baseline justify-between">
                 <h2 className="text-[15px] font-semibold">{filter === "alle" ? "Quellen" : SOURCES[filter as SourceKey].label}</h2>
