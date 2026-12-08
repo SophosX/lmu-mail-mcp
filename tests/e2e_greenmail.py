@@ -431,6 +431,49 @@ def web_test():
           "Sync-Uebersicht", str(sync)[:300])
     r = w.post("/api/web/sync/refresh", json={"source": "moodle"}, headers=ck)
     check(r.status_code == 403, "Aktualisieren ohne X-Studi abgelehnt")
+    # Persoenlicher Ueberblick + Abschnitt waehlen
+    ov = w.get("/api/web/overview", headers=ck).json()
+    check({"stage", "stages", "next", "exams", "moodle", "fristen", "news", "links"} <= set(ov)
+          and len(ov["stages"]) == 8, "Ueberblick: Struktur", str(ov)[:300])
+    check(all(f["date"] >= ov["today"] for f in ov["fristen"]), "Ueberblick: nur kommende Fristen")
+    r = w.post("/api/web/stage", json={"stage": "pj"}, headers={**ck, "X-Studi": "1"})
+    ov = w.get("/api/web/overview", headers=ck).json()
+    check(r.status_code == 200 and ov["stage"]["key"] == "pj" and ov["stage"]["source"] == "gewählt",
+          "Abschnitt waehlen", str(ov["stage"]))
+    check(w.post("/api/web/stage", json={"stage": "quatsch"}, headers={**ck, "X-Studi": "1"}).status_code == 400,
+          "unbekannter Abschnitt abgelehnt")
+    w.post("/api/web/stage", json={"stage": ""}, headers={**ck, "X-Studi": "1"})
+    check(app.store.get_pref(USER, "stage") is None, "Abschnitt zuruecksetzen = automatisch")
+    # Feedback, Wuensche, Stimmen, Dashboard
+    r = w.post("/api/web/feedback", json={"kind": "answer", "query": "Testfrage", "rating": -1, "comment": "fehlt"},
+               headers={**ck, "X-Studi": "1"})
+    row = app.store._one("SELECT * FROM feedback ORDER BY id DESC LIMIT 1")
+    check(r.status_code == 200 and row["rating"] == -1 and USER not in json.dumps(dict(row)),
+          "Feedback anonym gespeichert")
+    check(w.post("/api/web/feedback", json={"rating": 0}, headers={**ck, "X-Studi": "1"}).status_code == 400,
+          "leeres Feedback abgelehnt")
+    r = w.post("/api/web/requests", json={"title": "Dunkler Modus fuer PDFs", "body": "bitte"},
+               headers={**ck, "X-Studi": "1"})
+    rid = r.json().get("id")
+    lst = w.get("/api/web/requests", headers=ck).json()["requests"]
+    mine = [x for x in lst if x["id"] == rid]
+    check(mine and mine[0]["votes"] == 1 and mine[0]["voted"] and mine[0]["mine"], "Wunsch eingereicht + eigene Stimme")
+    r = w.post("/api/web/requests/vote", json={"id": rid}, headers={**ck, "X-Studi": "1"})
+    check(r.json().get("voted") is False, "Stimme zuruecknehmen")
+    check(w.post("/api/web/requests", json={"title": "x"}, headers={**ck, "X-Studi": "1"}).status_code == 400,
+          "zu kurzer Wunsch abgelehnt")
+    check(w.get("/api/web/admin", headers=ck).status_code == 403, "Dashboard nur fuer Betreiber")
+    app.cfg.admin_emails = [USER]
+    adm = w.get("/api/web/admin", headers=ck).json()
+    check(adm.get("searches_7d", 0) >= 1 and any(x["id"] == rid for x in adm["requests"]), "Dashboard fuer Betreiber")
+    r = w.post("/api/web/admin/request", json={"id": rid, "status": "geplant", "answer": "kommt"},
+               headers={**ck, "X-Studi": "1"})
+    lst = w.get("/api/web/requests", headers=ck).json()["requests"]
+    check(r.status_code == 200 and [x for x in lst if x["id"] == rid][0]["status"] == "geplant", "Status setzen")
+    check(w.get("/api/web/me", headers=ck).json().get("admin") is True, "me.admin fuer Betreiber")
+    app.cfg.admin_emails = []
+    sl = app.store._all("SELECT query FROM search_log")
+    check(sl and all(USER not in r["query"] for r in sl), "Suchprotokoll ohne Person")
     # Sperre durch Betreiber wirkt sofort auf Web-Sitzungen
     app.store.block(USER, "test")
     check(w.get("/api/web/me", headers=ck).status_code == 401, "gesperrte Person: Web-Sitzung ungueltig")

@@ -1,0 +1,362 @@
+{
+ "_hinweis": "Kuratierte, dauerhaft gepflegte Seiten je Studienabschnitt + Suchbegriffe fuer kommende Fristen. Termine kommen immer live aus den Quellen (nur zukuenftige).",
+ "allgemein": {
+  "fristen": [
+   {
+    "typ": "vorlesungszeiten",
+    "titel": "Vorlesungszeiten"
+   },
+   {
+    "titel": "Rückmeldung (Beiträge zahlen)",
+    "suche": "Termine für immatrikulierte Studierende Rückmeldung Zahlung",
+    "muss": "Rückmeldung",
+    "quelle": "termine-fuer-immatrikulierte",
+    "nicht": "Doppelimmatrikulation"
+   }
+  ],
+  "links": [
+   {
+    "titel": "Rückmeldung (LMU)",
+    "url": "https://www.lmu.de/de/workspace-fuer-studierende/1x1-des-studiums/rueckmeldung/"
+   },
+   {
+    "titel": "Vorlesungszeiten",
+    "url": "https://www.lmu.de/de/workspace-fuer-studierende/1x1-des-studiums/vorlesungszeiten/"
+   }
+  ]
+ },
+ "abschnitte": {
+  "erstsemester": {
+   "label": "Erstsemester (1. Semester)",
+   "fristen": [
+    {
+     "titel": "Ersti-Einführung",
+     "suche": "Ersti-Einführung Fachschaft Medizin Erstsemester",
+     "muss": "Einführung|Ersti",
+     "quelle": "fachschaft-medizin\\.de|med\\.lmu\\.de"
+    }
+   ],
+   "links": [
+    {
+     "titel": "Ersti-Einführung der Fachschaft",
+     "url": "https://www.fachschaft-medizin.de/studium/erstsemestereinfuehrung/"
+    },
+    {
+     "titel": "Alles zum 1. Semester",
+     "url": "https://www.fachschaft-medizin.de/studium/vorklinik/semester1/"
+    },
+    {
+     "titel": "Präparierbesteck leihen",
+     "url": "https://www.fachschaft-medizin.de/studium/praeparierbesteckverleih/"
+    },
+    {
+     "titel": "Mentoring im 1. Studienabschnitt",
+     "url": "https://www.lmu.de/med-mecumplus/de/teams/mecum-mentor/mentoring-im-1.-studienabschnitt/"
+    },
+    {
+     "titel": "Pflegepraktikum (vor dem Physikum)",
+     "url": "https://www.fachschaft-medizin.de/studium/pflegepraktikum-famulatur/"
+    }
+   ]
+  },
+  "vorklinik": {
+   "label": "Vorklinik (2.–4. Semester)",
+   "fristen": [
+    {
+     "titel": "Physikum: Meldeschluss (Zulassungsantrag)",
+     "suche": "Meldefrist Erster Abschnitt Ärztliche Prüfung Physikum",
+     "muss": "Meldefrist|Meldeschluss",
+     "quelle": "pruefungsamt-medizin",
+     "nicht": "Zweiten Abschnitt|Dritten Abschnitt|M2|M3"
+    },
+    {
+     "titel": "Physikum: Nachreichfrist Scheine",
+     "suche": "Nachreichung Scheine Gesamtbescheinigung Anlage 2a Ersten Abschnitt",
+     "muss": "Nachreich",
+     "auch": "Ersten Abschnitt|Anlage 2a",
+     "quelle": "pruefungsamt-medizin|merkblatt-m1"
+    },
+    {
+     "titel": "Physikum: mündlich-praktischer Teil",
+     "suche": "Merkblatt M1 mündlich-praktischer Teil Termine",
+     "muss": "mündlich",
+     "quelle": "merkblatt-m1"
+    },
+    {
+     "titel": "Physikum: schriftlicher Teil",
+     "suche": "Merkblatt M1 Erster Abschnitt schriftlicher Teil",
+     "muss": "schriftlich",
+     "quelle": "merkblatt-m1"
+    }
+   ],
+   "links": [
+    {
+     "titel": "Physikum – alles Wichtige (Fachschaft)",
+     "url": "https://www.fachschaft-medizin.de/studium/vorklinik/physikum/"
+    },
+    {
+     "titel": "Merkblatt M1 (Prüfungsamt)",
+     "url": "https://cms-cdn.lmu.de/media/lmu/downloads/pruefungsaemter/humanmedizin/merkblatt-m1.pdf"
+    },
+    {
+     "titel": "Prüfungsamt Medizin",
+     "url": "https://www.lmu.de/de/studium/wichtige-kontakte/pruefungsaemter/pruefungsamt-medizin/"
+    },
+    {
+     "titel": "Pflegepraktikum & Famulatur",
+     "url": "https://www.fachschaft-medizin.de/studium/pflegepraktikum-famulatur/"
+    },
+    {
+     "titel": "4. Semester (Fachschaft)",
+     "url": "https://www.fachschaft-medizin.de/studium/vorklinik/semester4/"
+    }
+   ]
+  },
+  "modul1": {
+   "label": "Modul 1",
+   "fristen": [
+    {
+     "titel": "Modul-1-Klausur",
+     "suche": "Klausur Modul 1 Blockklausuren Termine",
+     "muss": "Klausur",
+     "kurs": "Modul 1\\b"
+    },
+    {
+     "titel": "Modul-1-Nachklausur",
+     "suche": "Nachklausur Modul 1",
+     "muss": "Nachklausur",
+     "kurs": "Modul 1\\b"
+    }
+   ],
+   "links": [
+    {
+     "titel": "How to Klinik (Mentoring)",
+     "url": "https://www.lmu.de/med-mecumplus/de/teams/mecum-mentor/projekte/how-to-klinik/"
+    },
+    {
+     "titel": "Mentoring im 2. Studienabschnitt",
+     "url": "https://www.lmu.de/med-mecumplus/de/teams/mecum-mentor/mentoring-im-2.-studienabschnitt/"
+    },
+    {
+     "titel": "Famulatur – Regeln & Bescheinigungen",
+     "url": "https://www.fachschaft-medizin.de/studium/pflegepraktikum-famulatur/"
+    },
+    {
+     "titel": "Prüfungsamt Medizin",
+     "url": "https://www.lmu.de/de/studium/wichtige-kontakte/pruefungsaemter/pruefungsamt-medizin/"
+    }
+   ]
+  },
+  "modul23": {
+   "label": "Modul 2/3",
+   "fristen": [
+    {
+     "titel": "Modul-23-MC-Klausur",
+     "suche": "MC-Klausuren Modul 23 Termine",
+     "muss": "Klausur",
+     "kurs": "Modul 23",
+     "nicht": "Nachhol"
+    },
+    {
+     "titel": "Modul 23: Nachholklausur",
+     "suche": "Nachholklausur Modul 23",
+     "muss": "Nachhol",
+     "kurs": "Modul 23"
+    }
+   ],
+   "links": [
+    {
+     "titel": "Famulaturen & Doktorarbeiten (Fachschaft)",
+     "url": "https://www.fachschaft-medizin.de/angebote-fuer-studierende/famulaturen-und-doktorarbeiten/"
+    },
+    {
+     "titel": "Famulatur – Regeln & Bescheinigungen",
+     "url": "https://www.fachschaft-medizin.de/studium/pflegepraktikum-famulatur/"
+    },
+    {
+     "titel": "Mentoring im 2. Studienabschnitt",
+     "url": "https://www.lmu.de/med-mecumplus/de/teams/mecum-mentor/mentoring-im-2.-studienabschnitt/"
+    },
+    {
+     "titel": "M23-Kino",
+     "url": "https://www.lmu.de/med-mecumplus/de/teams/m23-kino/"
+    }
+   ]
+  },
+  "modul4": {
+   "label": "Modul 4",
+   "fristen": [
+    {
+     "titel": "Modul-4-Hauptklausur",
+     "suche": "Hauptklausur Modul 4",
+     "muss": "Hauptklausur",
+     "kurs": "Modul 4"
+    },
+    {
+     "titel": "Modul-4-Nachklausur",
+     "suche": "Nachklausur Modul 4",
+     "muss": "Nachklausur",
+     "auch": "Modul 4|Modul4"
+    }
+   ],
+   "links": [
+    {
+     "titel": "Famulaturen & Doktorarbeiten (Fachschaft)",
+     "url": "https://www.fachschaft-medizin.de/angebote-fuer-studierende/famulaturen-und-doktorarbeiten/"
+    },
+    {
+     "titel": "Modul 6 – Vorschau (Fachschaft)",
+     "url": "https://www.fachschaft-medizin.de/studium/klinik-lmu/modul6/"
+    },
+    {
+     "titel": "Mentoring im 2. Studienabschnitt",
+     "url": "https://www.lmu.de/med-mecumplus/de/teams/mecum-mentor/mentoring-im-2.-studienabschnitt/"
+    },
+    {
+     "titel": "Prüfungsamt Medizin",
+     "url": "https://www.lmu.de/de/studium/wichtige-kontakte/pruefungsaemter/pruefungsamt-medizin/"
+    }
+   ]
+  },
+  "modul5": {
+   "label": "Modul 5",
+   "fristen": [
+    {
+     "titel": "Modul-5-Klausur",
+     "suche": "Klausur Modul 5",
+     "muss": "Klausur",
+     "kurs": "Modul 5"
+    },
+    {
+     "titel": "Modul 6 beantragen",
+     "suche": "Beantragung Modul 6 regulär",
+     "muss": "Beantragung|Anmeldung",
+     "auch": "Modul 6",
+     "quelle": "oc\\.med\\.uni-muenchen\\.de"
+    },
+    {
+     "titel": "Modul 6 KI: Anmeldung",
+     "suche": "Anmeldung Modul 6 KI",
+     "muss": "Anmeldung",
+     "auch": "Modul 6 KI|Modul 6KI|M6 KI"
+    }
+   ],
+   "links": [
+    {
+     "titel": "Modul 6 (Fachschaft)",
+     "url": "https://www.fachschaft-medizin.de/studium/klinik-lmu/modul6/"
+    },
+    {
+     "titel": "Modul-6-Projekte",
+     "url": "https://www.lmu.de/med-mecumplus/de/dokta-boerse/modul-6-projekte/"
+    },
+    {
+     "titel": "Praktisches Jahr – Überblick",
+     "url": "https://www.med.lmu.de/de/studium/humanmedizin/praktisches-jahr/"
+    },
+    {
+     "titel": "Zweites Staatsexamen (M2)",
+     "url": "https://www.fachschaft-medizin.de/studium/klinik-lmu/zweites-staatsexamen/"
+    }
+   ]
+  },
+  "modul6": {
+   "label": "Modul 6",
+   "fristen": [
+    {
+     "titel": "M2: Zulassungsantrag (Meldeschluss)",
+     "suche": "Merkblatt M2 Zulassungsantrag Ausschlussfrist",
+     "muss": "Zulassungsantrag|Ausschlussfrist",
+     "quelle": "merkblatt-m2"
+    },
+    {
+     "titel": "M2: Nachreichfrist Gesamtbescheinigungen",
+     "suche": "Merkblatt M2 Nachreichfrist Gesamtbescheinigung",
+     "muss": "Nachreichfrist|nachgereicht",
+     "quelle": "merkblatt-m2"
+    },
+    {
+     "titel": "M2: schriftliche Prüfung",
+     "suche": "Merkblatt M2 Zweiter Abschnitt der Ärztlichen Prüfung Beginn",
+     "muss": "Zweiter Abschnitt",
+     "quelle": "merkblatt-m2"
+    },
+    {
+     "titel": "PJ: Bewerbung externe Tertiale",
+     "suche": "Bewerbung externer Studierender Tertial PJ-Zeiten",
+     "muss": "Bewerbung externer",
+     "quelle": "pj-startzeiten"
+    }
+   ],
+   "links": [
+    {
+     "titel": "Zweites Staatsexamen (M2)",
+     "url": "https://www.fachschaft-medizin.de/studium/klinik-lmu/zweites-staatsexamen/"
+    },
+    {
+     "titel": "Merkblatt M2 Frühjahr",
+     "url": "https://cms-cdn.lmu.de/media/lmu/downloads/pruefungsaemter/humanmedizin/merkblatt-m2-fruehjahr.pdf"
+    },
+    {
+     "titel": "Merkblatt M2 Herbst",
+     "url": "https://cms-cdn.lmu.de/media/lmu/downloads/pruefungsaemter/humanmedizin/merkblatt-m2-herbst.pdf"
+    },
+    {
+     "titel": "PJ – Bewerbung und Fristen",
+     "url": "https://www.med.lmu.de/de/studium/humanmedizin/praktisches-jahr/bewerbung-und-fristen/"
+    },
+    {
+     "titel": "Modul-6-Projekte",
+     "url": "https://www.lmu.de/med-mecumplus/de/dokta-boerse/modul-6-projekte/"
+    }
+   ]
+  },
+  "pj": {
+   "label": "Praktisches Jahr / M3",
+   "fristen": [
+    {
+     "titel": "M3: Zulassungsantrag (Meldeschluss)",
+     "suche": "Merkblatt M3 Zulassungsantrag Meldeschluss Ausschlussfrist",
+     "muss": "Zulassungsantrag|Ausschlussfrist|Meldeschluss|Meldefrist",
+     "quelle": "merkblatt.m3"
+    },
+    {
+     "titel": "M3: Nachreichtermin PJ-Bescheinigung",
+     "suche": "Merkblatt M3 Nachreichtermin PJ-Bescheinigung",
+     "muss": "Nachreich",
+     "quelle": "merkblatt.m3"
+    },
+    {
+     "titel": "M3: mündlich-praktische Prüfung",
+     "suche": "Merkblatt M3 mündlich-praktische Prüfung Termine",
+     "muss": "mündlich",
+     "quelle": "merkblatt.m3"
+    },
+    {
+     "titel": "PJ: Bewerbung externe Tertiale",
+     "suche": "Bewerbung externer Studierender Tertial PJ-Zeiten",
+     "muss": "Bewerbung externer",
+     "quelle": "pj-startzeiten"
+    }
+   ],
+   "links": [
+    {
+     "titel": "Praktisches Jahr – Überblick",
+     "url": "https://www.med.lmu.de/de/studium/humanmedizin/praktisches-jahr/"
+    },
+    {
+     "titel": "PJ-Regeln",
+     "url": "https://www.med.lmu.de/de/studium/humanmedizin/praktisches-jahr/pj-regeln/"
+    },
+    {
+     "titel": "PJ und M3 (Fachschaft)",
+     "url": "https://www.fachschaft-medizin.de/studium/pj-m3/"
+    },
+    {
+     "titel": "PJ – Bewerbung und Fristen",
+     "url": "https://www.med.lmu.de/de/studium/humanmedizin/praktisches-jahr/bewerbung-und-fristen/"
+    }
+   ]
+  }
+ }
+}

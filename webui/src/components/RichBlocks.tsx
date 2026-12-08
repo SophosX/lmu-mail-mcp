@@ -20,7 +20,7 @@ export function NotenCard({ data }: { data: NotenData }) {
       <div className="flex items-center gap-2.5 border-b border-zinc-100 bg-gradient-to-r from-accent-50/70 to-transparent px-5 py-3.5 dark:border-zinc-800 dark:from-accent-500/10">
         <BarChart3 className="h-4 w-4 text-accent-600 dark:text-accent-300" />
         <h3 className="text-[15px] font-semibold">{data.titel || "Deine Ergebnisse"}</h3>
-        <span className="ml-auto text-xs text-zinc-400">{all.length} Teilleistungen</span>
+        <span className="ml-auto text-xs text-zinc-400">{all.length} {all.some((t) => !isNaN(t.p)) ? "Teilleistungen" : "Leistungen"}</span>
       </div>
       {(best || worst) && (
         <div className="grid grid-cols-2 gap-px border-b border-zinc-100 bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-800">
@@ -36,7 +36,7 @@ export function NotenCard({ data }: { data: NotenData }) {
               {p.datum && <span className="text-xs text-zinc-400">{p.datum}</span>}
               {p.status && <span className={cn("rounded-full px-2 py-0.5 text-[11px] font-medium", p.status.startsWith("vorl") ? "bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300" : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800")}>{p.status}</span>}
             </div>
-            <div className="space-y-3">
+            <div className={p.teile.every((t) => isNaN(num(t.punkte))) ? "space-y-2" : "space-y-3"}>
               {p.teile.map((t, j) => <Bar key={j} t={t} />)}
             </div>
           </div>
@@ -64,8 +64,25 @@ function Stat({ icon: Icon, tone, label, value, sub }: { icon: typeof TrendingUp
   );
 }
 
+/** Nur Note, keine Punkte (z. B. LSF-Notenspiegel): Zeile mit farbiger Note statt Balken. */
+function GradeRow({ t }: { t: Teil }) {
+  const note = String(t.note ?? "").trim();
+  const n = num(note);
+  const tone = /nicht|^nb$|^5/i.test(note) ? "bg-rose-50 text-rose-700 dark:bg-rose-500/10 dark:text-rose-300"
+    : /bestanden|^b$|^be$/i.test(note) || n <= 2 ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300"
+      : n >= 4 ? "bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300"
+        : "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200";
+  return (
+    <div className="flex items-baseline justify-between gap-3 text-[13px]">
+      <span className="min-w-0 text-zinc-600 dark:text-zinc-300">{t.fach}</span>
+      <span className={cn("shrink-0 rounded-md px-2 py-0.5 text-xs font-semibold tabular-nums", tone)}>{note ? (isNaN(n) ? note : `Note ${note}`) : "–"}</span>
+    </div>
+  );
+}
+
 function Bar({ t }: { t: Teil }) {
   const p = num(t.punkte), m = num(t.max ?? NaN), med = num(t.median ?? NaN), g = num(t.grenze ?? NaN);
+  if (isNaN(p)) return <GradeRow t={t} />;
   const scale = m > 0 ? m : Math.max(p, isNaN(med) ? 0 : med, isNaN(g) ? 0 : g) * 1.25 || 1;
   const pct = Math.min(100, (p / scale) * 100);
   // Farbe: unter Bestehensgrenze rot, sonst nach Jahrgangs-Median gruen/orange, ohne Vergleich neutral

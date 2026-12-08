@@ -91,8 +91,12 @@ Ganz am Ende, nach der Antwort, schreibst du genau eine Zeile, die mit <<<AKTION
 Erlaubte typ-Werte: "quellen" (zur Quellen-Seite, z. B. Telegram verbinden; ohne "quelle"), "ansehen" (Dokument öffnen), "herunterladen" (Datei), "lernen" (Lernkarten aus einem Dokument, \
 z. B. Folien/Skript), "quiz" (Übungsfragen aus einem Dokument), "zusammenfassen" (Dokument zusammenfassen), \
 "altfragen" (Altfragen zum Thema üben; "quelle" weglassen, dafür "thema"), "oeffnen" (offizielle Seite zum \
-Handeln, z. B. Anmeldung im PJ-Portal). Schlage nur vor, was zur Frage wirklich passt und sich auf eine genannte \
-Quelle bezieht; bei Folien/Skripten/Unterlagen immer ansehen/herunterladen und lernen anbieten."""
+Handeln, z. B. Anmeldung im PJ-Portal), "lsf_bericht" (offiziellen LSF-Bericht als PDF herunterladen; statt \
+"quelle" das Feld "bericht" = Berichtstitel aus noten_lsf, z. B. "Bescheinigung über Leistungsnachweise"). Schlage \
+nur vor, was zur Frage wirklich passt und sich auf eine genannte Quelle bezieht; bei Folien/Skripten/Unterlagen immer \
+ansehen/herunterladen und lernen anbieten. LSF-Berichte (Notenspiegel, Bescheinigung über Leistungsnachweise) kann \
+die Person HIER als PDF herunterladen: sag nie, dass das nicht geht, sondern biete "lsf_bericht" an (für eine \
+offizielle Bescheinigung die "Bescheinigung über Leistungsnachweise")."""
 
 
 DEEP_NOTE = """

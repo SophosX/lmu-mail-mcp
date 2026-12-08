@@ -134,6 +134,7 @@ class ToolRunner:
     def __init__(self, app, g, ctx):
         self.app, self.g, self.ctx = app, g, ctx
         self.docs: dict[str, str] = {}      # url -> Titel
+        self.lsf_report: str | None = None  # zuletzt gelesener LSF-Bericht (-> Knopf "PDF herunterladen")
         self.used: list[str] = []
         self.personal = False               # private Daten im Kontext -> keine Web-Suche mehr
         self.last_summary = ""
@@ -315,7 +316,12 @@ class ToolRunner:
         rep = _str(inp.get("bericht"), 40)
         if rep:
             rep = rep.lower().replace("ü", "ue").replace("leistungsuebersicht", "leistungs")
-        return await self._thread(lambda: self.app.lsf.grades(self.ctx, _str(inp.get("studiengang"), 60), rep, 20000))
+        res = await self._thread(lambda: self.app.lsf.grades(self.ctx, _str(inp.get("studiengang"), 60), rep, 20000))
+        if isinstance(res, dict) and res.get("report"):
+            self.lsf_report = res["report"]
+            res["download"] = ("Die Person kann jeden dieser Berichte auf der Plattform als PDF herunterladen: "
+                               "Aktion typ 'lsf_bericht' mit 'bericht' = Titel aus reports.")
+        return res
 
     async def t_lsf_seite(self, inp):
         self.personal = True

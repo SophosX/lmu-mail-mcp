@@ -1,4 +1,4 @@
-import { Lock, LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
+import { BarChart3, Lightbulb, Lock, LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, type Me } from "../lib/api";
 import { useLocation } from "../lib/router";
@@ -25,6 +25,8 @@ export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () 
   const nav = [
     { to: "/", label: "Suche", icon: Search, active: path === "/" },
     { to: "/quellen", label: "Quellen", icon: RefreshCw, active: path === "/quellen" },
+    { to: "/wuensche", label: "Feedback & Wünsche", icon: Lightbulb, active: path === "/wuensche" },
+    ...(me.admin ? [{ to: "/admin", label: "Dashboard", icon: BarChart3, active: path === "/admin" }] : []),
   ];
   return (
     <header className={cn("sticky top-0 z-30", bare ? "" : "border-b border-zinc-200/70 bg-white/85 backdrop-blur-xl dark:border-zinc-800/70 dark:bg-zinc-950/80")}>

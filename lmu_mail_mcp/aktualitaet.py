@@ -20,7 +20,7 @@ MONTHS = {"januar": 1, "jänner": 1, "februar": 2, "märz": 3, "maerz": 3, "apri
           "august": 8, "september": 9, "oktober": 10, "november": 11, "dezember": 12}
 _M = "|".join(MONTHS)
 _NUM = re.compile(r"(?<![\d.])(\d{1,2})\.\s?(?:[-–/]\s?\d{1,2}\.\s?)?(\d{1,2})\.\s?(20\d{2})(?!\d)")
-_TXT = re.compile(r"(?<![\d.])(\d{1,2})\.\s*(?:[-–/]\s*\d{1,2}\.\s*)?(" + _M + r")\s+(20\d{2})(?!\d)", re.I)
+_TXT = re.compile(r"(?<![\d.])(\d{1,2})\.\s*(?:(?:[-–/]|bis)\s*\d{1,2}\.\s*)?(" + _M + r")\s+(20\d{2})(?!\d)", re.I)
 _ISO = re.compile(r"(?<![\d-])(20\d{2})-(\d{2})-(\d{2})(?![\d-])")
 # Datumsangaben, die keine Termine sind (Historie, Fassungen, Stand)
 _NOT_EVENT = re.compile(r"(seit|vom|stand|fassung|in kraft|geändert|geaendert|gültig ab|gueltig ab|zuletzt|erstellt|"

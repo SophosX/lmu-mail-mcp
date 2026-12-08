@@ -1,4 +1,5 @@
 import { ArrowUp, BookOpen, CalendarDays, Check, ChevronDown, Globe, GraduationCap, Loader2, Mail, MessageCircle, RotateCw, ScrollText, Search, Sparkles, Stethoscope } from "lucide-react";
+import { FeedbackBar } from "./Feedback";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { streamAnswer, type AiActions, type AiSource, type AiStatus } from "../lib/api";
 import { cn } from "../lib/utils";
@@ -343,7 +344,10 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
       {state === "done" && footer}
       {state === "done" && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[11.5px] text-zinc-400">KI-generiert (Claude) · kann Fehler enthalten – wichtige Fristen bitte in der Quelle prüfen.</p>
+          <div className="space-y-1">
+            <p className="text-[11.5px] text-zinc-400">KI-generiert (Claude) · kann Fehler enthalten – wichtige Fristen bitte in der Quelle prüfen.</p>
+            <FeedbackBar kind="answer" query={q} refText={text} />
+          </div>
           {!deep && (
             <button onClick={() => setDeep(true)} title="Mehr Schritte, alle Quellen, OC/Moodle/Postfach durchgehen – dauert länger"
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-gradient-to-r from-accent-600 to-violet-600 px-3 py-1 text-xs font-semibold text-white shadow-sm transition hover:opacity-90">

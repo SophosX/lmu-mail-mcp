@@ -106,6 +106,8 @@ class Config:
     operator_contact: str = ""
     enable_staff: bool = False
     allowed_emails: list[str] = field(default_factory=list)  # leer = alle erlaubten Domains
+    # Betreiber-Dashboard (studi./admin): Nutzung, Feedback, Wuensche, KI-Kosten - nur diese Adressen
+    admin_emails: list[str] = field(default_factory=lambda: ["fesl.al@campus.lmu.de"])
     # Stundenplan (OC der Medizinischen Fakultaet) ueber das LRZ-eduVPN des jeweiligen Nutzers
     enable_calendar: bool = True
     eduvpn_profile: str = "lmu-split-wg_wireguard+udp"

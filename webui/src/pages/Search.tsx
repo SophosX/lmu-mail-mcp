@@ -2,6 +2,7 @@ import { ArrowRight, Award, CalendarDays, ChevronDown, Download, Eye, FileArchiv
 import { useEffect, useMemo, useState } from "react";
 import { Header } from "../components/Header";
 import { Logo } from "../components/Logo";
+import { Overview } from "../components/Overview";
 import { AiAnswer } from "../components/AiAnswer";
 import { ActionBar, learnHref } from "../components/ActionBar";
 import { AltfrageCard, docHref, HitItem, MailItem, TelegramItem } from "../components/Results";
@@ -69,14 +70,16 @@ function Home({ me, onLogout, onSearch }: { me: Me; onLogout: () => void; onSear
     <div className="flex min-h-dvh flex-col">
       <div aria-hidden className="pointer-events-none fixed inset-x-0 top-0 -z-10 h-[560px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.12),transparent_65%)] dark:bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.18),transparent_65%)]" />
       <Header me={me} onLogout={onLogout} bare />
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center px-5 pt-[10vh] pb-16">
+      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center px-5 pt-[8vh] pb-16">
         <Logo size="xl" />
         <p className="mt-3 text-center text-zinc-500 dark:text-zinc-400">
           {first ? `Hallo ${first}! ` : ""}Frag alles rund ums Studium – Noten, Stundenplan, Lernen, Dateien, Mails.
         </p>
         <div className="mt-8 w-full max-w-2xl"><SearchBox onSubmit={onSearch} autoFocus placeholders={PLACEHOLDERS} /></div>
         <div className="mt-5"><ModeToggle ai={me.ai} /></div>
-        <div className="mt-10 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
+        <Overview />
+        <h2 className="mt-12 w-full text-[15px] font-semibold tracking-tight">Das kannst du fragen</h2>
+        <div className="mt-3 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
           {CATEGORIES.filter((c) => !c.need || (c.need === "altfragen" ? sync?.altfragen.state === "ok" : sync?.telegram.state === "ok"))
             .map((c) => (
               <div key={c.title} className="group rounded-2xl border border-zinc-200/80 bg-white/70 p-4 text-left backdrop-blur transition hover:border-zinc-300 hover:shadow-[0_4px_20px_-8px_rgba(0,0,0,0.12)] dark:border-zinc-800 dark:bg-zinc-900/50 dark:hover:border-zinc-700">

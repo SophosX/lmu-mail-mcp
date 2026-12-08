@@ -62,6 +62,7 @@ class WebApi:
         self.app = app
         self.cfg = app.cfg
         self.store = app.store
+        self._overview: dict[str, tuple[float, dict]] = {}     # email -> (Zeit, Ueberblick), 10 Minuten
 
     # ------------------------------------------------------------------ Hilfen
     def _json(self, obj: Any, status: int = 200) -> JSONResponse:
@@ -122,6 +123,14 @@ class WebApi:
             ("/api/web/sync", ["GET"], self._wrap(self.sync)),
             ("/api/web/sync/refresh", ["POST"], self._wrap(self.refresh)),
             ("/api/web/telegram/link", ["POST"], self._wrap(self.telegram_link)),
+            ("/api/web/lsf/report", ["GET"], self._wrap(self.lsf_report)),
+            ("/api/web/overview", ["GET"], self._wrap(self.overview)),
+            ("/api/web/feedback", ["POST"], self._wrap(self.feedback)),
+            ("/api/web/requests", ["GET", "POST"], self._wrap(self.requests)),
+            ("/api/web/requests/vote", ["POST"], self._wrap(self.vote)),
+            ("/api/web/admin", ["GET"], self._wrap(self.admin)),
+            ("/api/web/admin/request", ["POST"], self._wrap(self.admin_request)),
+            ("/api/web/stage", ["POST"], self._wrap(self.set_stage)),
         ]
 
     # ------------------------------------------------------------------ Anmeldung
@@ -162,7 +171,18 @@ class WebApi:
         g, ctx = self._session(request)
         name = (g.sender_name or g.email.split("@")[0].split(".")[-1]).strip()
         return self._json({"email": g.email, "name": name, "oc_access": bool(self.store.get_flag(g.email, "oc_ok")),
-                           "ai": self._ai_status(g.email), "sources": self._sources_status(g.email)})
+                           "ai": self._ai_status(g.email), "sources": self._sources_status(g.email),
+                           "admin": self._is_admin(g.email)})
+
+    def _is_admin(self, email: str) -> bool:
+        return email.lower() in {e.lower() for e in self.cfg.admin_emails}
+
+    def _user_hash(self, email: str) -> str:
+        """Pseudonym fuer Feedback/Wuensche/Stimmen: keine Mailadresse speichern, aber Doppelstimmen erkennen."""
+        import hashlib
+        import hmac
+        key = self.store.server_pepper()
+        return hmac.new(key, email.lower().encode(), hashlib.sha256).hexdigest()[:24]
 
     def _sources_status(self, email: str) -> dict:
         """Welche persoenlichen Quellen sind verbunden? (fuer Hinweise in Suche, KI und Quellen-Seite)"""
@@ -194,6 +214,13 @@ class WebApi:
                 if s in ("wissen", "telegram", "mail")}
         limit = max(1, min(int(request.query_params.get("limit") or 10), 25))
         out = await self.app.bundle_search(g, ctx, "Web (studi)", q, srcs, limit, best_passage=True)
+        try:      # anonym (ohne Person), 90 Tage: Top-Suchen und Suchen ohne Treffer fuers Dashboard
+            from .ranking import PERSONAL, PERSONAL_DATA
+            logged = "(persönliche Frage)" if (PERSONAL.search(q) or PERSONAL_DATA.search(q)) else q
+            self.store.log_search(logged, len(out.get("wissen", [])) + len(out.get("telegram", [])),
+                                  not self.store.get_flag(g.email, "ai_off"))
+        except Exception:  # noqa: BLE001
+            log.warning("Suchprotokoll nicht geschrieben")
         # Begriffe zum Markieren = was die Suche tatsaechlich verwendet (Stamm, Synonyme)
         from .wissen import query_groups
         out["terms"] = sorted({re.sub(r'["*]', "", a).strip() for grp in query_groups(q) for a in grp} - {""},
@@ -290,6 +317,23 @@ class WebApi:
                         headers={"Content-Disposition": _disposition(name), "Cache-Control": "private, no-store",
                                  "X-Content-Type-Options": "nosniff"})
 
+    async def lsf_report(self, request: Request) -> Response:
+        """Offiziellen LSF-Bericht (PDF) fuer die Person selbst herunterladen - ueber ihren eigenen VPN-Zugang."""
+        g, ctx = self._session(request)
+        name = (request.query_params.get("name") or "").strip()[:80] or None
+        program = (request.query_params.get("program") or "").strip()[:60] or None
+        from .lsf import LsfError
+        try:
+            fname, ctype, data = await anyio.to_thread.run_sync(
+                lambda: self.app.lsf.download_report(ctx, program, name, self.cfg.download_max_mb * 1024 * 1024))
+        except LsfError as ex:
+            raise ApiError(502, str(ex))
+        except mwn.MwnError as ex:
+            raise ApiError(502, f"LSF gerade nicht erreichbar ({ex}).")
+        self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="lsf_report_download",
+                         detail={"report": (name or "")[:60]})
+        return Response(data, media_type=ctype, headers={**NO_STORE, "Content-Disposition": _disposition(fname)})
+
     @staticmethod
     def _parse_actions(raw: str, sources: list[dict]) -> dict | None:
         """KI-Vorschlaege pruefen: nur erlaubte Typen, nur existierende Quellen, kurze Texte."""
@@ -301,7 +345,8 @@ class WebApi:
         except ValueError:
             return None
         by_n = {s["n"] if "n" in s else i: s for i, s in enumerate(sources, 1)}
-        allowed = {"ansehen", "herunterladen", "lernen", "quiz", "zusammenfassen", "altfragen", "oeffnen", "quellen"}
+        allowed = {"ansehen", "herunterladen", "lernen", "quiz", "zusammenfassen", "altfragen", "oeffnen", "quellen",
+                   "lsf_bericht"}
         acts = []
         for a in (data.get("aktionen") or [])[:5]:
             if not isinstance(a, dict) or a.get("typ") not in allowed:
@@ -310,6 +355,11 @@ class WebApi:
             if a["typ"] == "quellen":
                 if "altfrage" not in label.lower() and "docsdocs" not in label.lower():   # nicht selbst verbindbar
                     acts.append({"type": "quellen", "label": label or "Quellen verbinden"})
+                continue
+            if a["typ"] == "lsf_bericht":
+                rep = re.sub(r"[^\w äöüÄÖÜß()\-.,/]", "", str(a.get("bericht") or ""))[:80].strip()
+                acts.append({"type": "lsf_bericht", "label": label or "PDF herunterladen",
+                             "report": rep or "Leistungsübersicht"})
                 continue
             if a["typ"] == "altfragen":
                 acts.append({"type": "altfragen", "label": label or "Altfragen üben",
@@ -560,6 +610,11 @@ class WebApi:
                         if acts and not any(x.startswith("altfragen:") for x in
                                             self.app._wissen_scopes(ctx, [], kick=False)):
                             acts["actions"] = [a for a in acts["actions"] if a["type"] != "altfragen"]
+                        if runner.lsf_report and not any(a["type"] == "lsf_bericht" for a in
+                                                         (acts or {}).get("actions", [])):
+                            acts = acts or {"actions": [], "followups": []}
+                            acts["actions"].insert(0, {"type": "lsf_bericht", "label": "PDF herunterladen",
+                                                       "report": runner.lsf_report})
                         if acts:
                             yield _sse("actions", acts)
                         full = "".join(text).strip()
@@ -586,6 +641,159 @@ class WebApi:
 
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    # ------------------------------------------------------------------ Persoenlicher Ueberblick
+    async def overview(self, request: Request) -> Response:
+        """"Fuer dich gerade wichtig": Abschnitt (erkannt oder gewaehlt), als Naechstes, Pruefungen, Abgaben,
+        Fristen aus aktuellen Quellen, Neues aus den eigenen Kursen, wichtige Links."""
+        g, ctx = self._session(request)
+        return self._json(await self.build_overview(g, ctx, request.query_params.get("refresh") == "1"))
+
+    async def build_overview(self, g, ctx: GrantCtx, refresh: bool = False) -> dict:
+        """Gemeinsam fuer Web-Startseite und MCP-Werkzeug my_overview (10 Minuten zwischengespeichert)."""
+        from . import ueberblick as ub
+        email = g.email.lower()
+        hit = self._overview.get(email)
+        if hit and time.time() - hit[0] < 600 and not refresh:
+            return hit[1]
+        now = dt.datetime.now(kal.TZ)
+        today = now.date()
+        notes: list[str] = []
+        got: dict[str, Any] = {"events": [], "courses": [], "moodle": []}
+
+        async def events():
+            if not (self.cfg.enable_calendar and email.endswith("@campus.lmu.de")):
+                return
+            try:
+                evs, _ts = await anyio.to_thread.run_sync(lambda: self.app.calendar.events(ctx))
+                got["events"] = [e.to_dict(False) for e in
+                                 kal.select(evs, today - dt.timedelta(days=21), today + dt.timedelta(days=100))]
+            except Exception as ex:  # noqa: BLE001
+                log.info("Ueberblick: Stundenplan %s", type(ex).__name__)
+                notes.append("Stundenplan gerade nicht abrufbar.")
+
+        async def courses():
+            try:
+                got["courses"] = await anyio.to_thread.run_sync(lambda: self.app._user_courses(ctx))
+            except Exception as ex:  # noqa: BLE001
+                log.info("Ueberblick: Moodle-Kurse %s", type(ex).__name__)
+
+        async def moodle():
+            try:
+                res = await anyio.to_thread.run_sync(lambda: self.app.moodle.upcoming(ctx, 21))
+                got["moodle"] = [e for e in res.get("events", []) if not e.get("overdue")][:6]
+            except Exception as ex:  # noqa: BLE001
+                log.info("Ueberblick: Moodle-Termine %s", type(ex).__name__)
+
+        with anyio.move_on_after(40):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(events)
+                tg.start_soon(courses)
+                tg.start_soon(moodle)
+        det = ub.detect_stage(got["events"], got["courses"], today)
+        chosen = self.store.get_pref(email, "stage")
+        stage = chosen if chosen in {s["key"] for s in ub.stages()} else det["stage"]
+        scopes = [x for x in self.app._wissen_scopes(ctx, [], kick=False) if not x.startswith("altfragen:")]
+        fristen = await anyio.to_thread.run_sync(lambda: ub.fristen(self.app.wissen, stage, scopes, today))
+        news = await anyio.to_thread.run_sync(lambda: ub.news(self.app.wissen, got["courses"], stage, today))
+        labels = {s["key"]: s["label"] for s in ub.stages()}
+        out = {
+            "today": today.isoformat(),
+            "stage": {"key": stage, "label": labels.get(stage), "source": "gewählt" if chosen == stage and chosen
+                      else ("erkannt" if stage else None), "detected": det["stage"],
+                      "detected_label": labels.get(det["stage"]), "evidence": det.get("evidence", [])},
+            "stages": ub.stages(),
+            "next": ub.upcoming_events(got["events"], today, now.strftime("%H:%M")),
+            "exams": ub.exams(got["events"], today),
+            "moodle": got["moodle"],
+            "fristen": fristen,
+            "news": news,
+            "links": ub.links(stage),
+            "notes": notes,
+            "generated": now.strftime("%H:%M"),
+        }
+        self._overview[email] = (time.time(), out)
+        return out
+
+    async def set_stage(self, request: Request) -> Response:
+        from . import ueberblick as ub
+        g, _ctx = self._session(request)
+        body = await request.json()
+        key = str(body.get("stage") or "")
+        if key and key not in {s["key"] for s in ub.stages()}:
+            raise ApiError(400, "Unbekannter Abschnitt.")
+        self.store.set_pref(g.email, "stage", key or None)       # leer = wieder automatisch erkennen
+        self._overview.pop(g.email.lower(), None)
+        return self._json({"ok": True})
+
+    # ------------------------------------------------------------------ Feedback, Wuensche, Betreiber-Dashboard
+    async def feedback(self, request: Request) -> Response:
+        g, _ctx = self._session(request)
+        body = await request.json()
+        try:
+            rating = int(body.get("rating") or 0)
+        except (TypeError, ValueError):
+            rating = 0
+        if rating not in (-1, 1) and not str(body.get("comment") or "").strip():
+            raise ApiError(400, "Bitte bewerten oder einen Kommentar schreiben.")
+        kind = str(body.get("kind") or "answer")[:20]
+        if kind not in ("answer", "search", "overview", "allgemein"):
+            kind = "allgemein"
+        self.store.add_feedback(kind=kind, query=str(body.get("query") or ""), rating=max(-1, min(1, rating)),
+                                comment=str(body.get("comment") or "").strip(), ref=str(body.get("ref") or ""),
+                                user_hash=self._user_hash(g.email))
+        return self._json({"ok": True})
+
+    async def requests(self, request: Request) -> Response:
+        g, _ctx = self._session(request)
+        uh = self._user_hash(g.email)
+        if request.method == "POST":
+            body = await request.json()
+            title = re.sub(r"\s+", " ", str(body.get("title") or "")).strip()
+            text = str(body.get("body") or "").strip()
+            if len(title) < 5:
+                raise ApiError(400, "Bitte einen kurzen Titel (mind. 5 Zeichen) angeben.")
+            mine_today = self.store._one("SELECT COUNT(*) n FROM feature_requests WHERE user_hash=? AND ts>?",
+                                         (uh, time.time() - 86400))["n"]
+            if mine_today >= 10:
+                raise ApiError(429, "Heute schon viele Wünsche eingereicht - morgen wieder.")
+            rid = self.store.add_request(title, text, uh)
+            return self._json({"ok": True, "id": rid})
+        rows = self.store.list_requests(uh)
+        for r in rows:
+            r.pop("user_hash", None)
+        return self._json({"requests": rows})
+
+    async def vote(self, request: Request) -> Response:
+        g, _ctx = self._session(request)
+        body = await request.json()
+        try:
+            rid = int(body.get("id"))
+        except (TypeError, ValueError):
+            raise ApiError(400, "Ungueltige Anfrage.")
+        if not self.store._one("SELECT 1 FROM feature_requests WHERE id=?", (rid,)):
+            raise ApiError(404, "Wunsch nicht gefunden.")
+        return self._json({"ok": True, "voted": self.store.toggle_vote(rid, self._user_hash(g.email))})
+
+    async def admin(self, request: Request) -> Response:
+        g, _ctx = self._session(request)
+        if not self._is_admin(g.email):
+            raise ApiError(403, "Nur für Betreiber.")
+        stats = self.store.admin_stats()
+        stats["requests"] = self.store.list_requests("")
+        return self._json(stats)
+
+    async def admin_request(self, request: Request) -> Response:
+        g, _ctx = self._session(request)
+        if not self._is_admin(g.email):
+            raise ApiError(403, "Nur für Betreiber.")
+        body = await request.json()
+        status = str(body.get("status") or "offen")
+        if status not in ("offen", "geplant", "in Arbeit", "erledigt", "abgelehnt"):
+            raise ApiError(400, "Unbekannter Status.")
+        self.store.set_request_status(int(body.get("id") or 0), status, str(body.get("answer") or "").strip()[:1000]
+                                      or None)
+        return self._json({"ok": True})
 
     # ------------------------------------------------------------------ Sync-Uebersicht
     def _sync_status(self, g, ctx: GrantCtx) -> dict:

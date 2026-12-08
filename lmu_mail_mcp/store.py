@@ -50,6 +50,16 @@ CREATE TABLE IF NOT EXISTS user_secrets (email TEXT NOT NULL, name TEXT NOT NULL
     PRIMARY KEY (email, name));
 CREATE TABLE IF NOT EXISTS flags (email TEXT NOT NULL, name TEXT NOT NULL, ts REAL NOT NULL,
     PRIMARY KEY (email, name));
+CREATE TABLE IF NOT EXISTS prefs (email TEXT NOT NULL, key TEXT NOT NULL, value TEXT, ts REAL,
+    PRIMARY KEY (email, key));
+CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT, query TEXT, rating INTEGER,
+    comment TEXT, ref TEXT, user_hash TEXT);
+CREATE TABLE IF NOT EXISTS feature_requests (id INTEGER PRIMARY KEY, ts REAL NOT NULL, title TEXT NOT NULL, body TEXT,
+    user_hash TEXT, status TEXT DEFAULT 'offen', answer TEXT);
+CREATE TABLE IF NOT EXISTS feature_votes (request_id INTEGER NOT NULL, user_hash TEXT NOT NULL, ts REAL,
+    PRIMARY KEY (request_id, user_hash));
+CREATE TABLE IF NOT EXISTS search_log (id INTEGER PRIMARY KEY, ts REAL NOT NULL, query TEXT, hits INTEGER, ai INTEGER,
+    mode TEXT);
 CREATE TABLE IF NOT EXISTS ai_usage (id INTEGER PRIMARY KEY, email TEXT NOT NULL, ts REAL NOT NULL, kind TEXT,
     model TEXT, in_tokens INTEGER, out_tokens INTEGER, cache_read INTEGER, cache_write INTEGER, cost_usd REAL,
     cached INTEGER DEFAULT 0);
@@ -193,6 +203,7 @@ class Store:
             self._db.execute("DELETE FROM profiles WHERE email=?", (email,))
             self._db.execute("DELETE FROM flags WHERE email=?", (email,))
             self._db.execute("DELETE FROM ai_usage WHERE email=?", (email,))
+            self._db.execute("DELETE FROM prefs WHERE email=?", (email,))
             self._db.execute("DELETE FROM user_secrets WHERE email=?", (email,))
             self._db.execute("DELETE FROM user_keys WHERE email=?", (email,))
             self._db.execute("DELETE FROM tg_accounts WHERE email=?", (email,))
@@ -324,6 +335,84 @@ class Store:
 
     def delete_flag(self, email: str, name: str) -> None:
         self._x("DELETE FROM flags WHERE email=? AND name=?", (email.lower(), name))
+
+    def server_pepper(self) -> bytes:
+        """Zufaelliger Server-Schluessel fuer Pseudonyme (einmal erzeugt, bleibt in der DB)."""
+        r = self._one("SELECT value FROM prefs WHERE email='' AND key='pepper'")
+        if r and r["value"]:
+            return bytes.fromhex(r["value"])
+        import secrets as _s
+        v = _s.token_hex(32)
+        self._x("INSERT OR IGNORE INTO prefs VALUES ('', 'pepper', ?, ?)", (v, time.time()))
+        return bytes.fromhex(self._one("SELECT value FROM prefs WHERE email='' AND key='pepper'")["value"])
+
+    # -- Einstellungen pro Person (z. B. Studienabschnitt) ----------------------
+    def get_pref(self, email: str, key: str) -> str | None:
+        r = self._one("SELECT value FROM prefs WHERE email=? AND key=?", (email.lower(), key))
+        return r["value"] if r else None
+
+    def set_pref(self, email: str, key: str, value: str | None) -> None:
+        if value is None:
+            self._x("DELETE FROM prefs WHERE email=? AND key=?", (email.lower(), key))
+        else:
+            self._x("INSERT OR REPLACE INTO prefs VALUES (?,?,?,?)", (email.lower(), key, value, time.time()))
+
+    # -- Feedback, Wuensche, anonymes Suchprotokoll -------------------------------
+    def add_feedback(self, *, kind: str, query: str, rating: int, comment: str, ref: str, user_hash: str) -> None:
+        self._x("INSERT INTO feedback (ts, kind, query, rating, comment, ref, user_hash) VALUES (?,?,?,?,?,?,?)",
+                (time.time(), kind, query[:300], rating, comment[:2000], ref[:500], user_hash))
+
+    def log_search(self, query: str, hits: int, ai: bool, mode: str = "web") -> None:
+        now = time.time()
+        self._x("INSERT INTO search_log (ts, query, hits, ai, mode) VALUES (?,?,?,?,?)",
+                (now, query[:300], hits, int(ai), mode))
+        self._x("DELETE FROM search_log WHERE ts < ?", (now - 90 * 86400,))     # anonym, 90 Tage
+
+    def add_request(self, title: str, body: str, user_hash: str) -> int:
+        cur = self._x("INSERT INTO feature_requests (ts, title, body, user_hash) VALUES (?,?,?,?)",
+                      (time.time(), title[:140], body[:3000], user_hash))
+        rid = cur.lastrowid
+        self._x("INSERT OR IGNORE INTO feature_votes VALUES (?,?,?)", (rid, user_hash, time.time()))
+        return rid
+
+    def toggle_vote(self, rid: int, user_hash: str) -> bool:
+        if self._one("SELECT 1 FROM feature_votes WHERE request_id=? AND user_hash=?", (rid, user_hash)):
+            self._x("DELETE FROM feature_votes WHERE request_id=? AND user_hash=?", (rid, user_hash))
+            return False
+        self._x("INSERT INTO feature_votes VALUES (?,?,?)", (rid, user_hash, time.time()))
+        return True
+
+    def list_requests(self, user_hash: str) -> list[dict]:
+        rows = self._all("SELECT r.id, r.ts, r.title, r.body, r.status, r.answer, r.user_hash = ? AS mine, "
+                         "(SELECT COUNT(*) FROM feature_votes v WHERE v.request_id = r.id) AS votes, "
+                         "EXISTS(SELECT 1 FROM feature_votes v WHERE v.request_id = r.id AND v.user_hash = ?) AS voted "
+                         "FROM feature_requests r ORDER BY votes DESC, r.ts DESC LIMIT 200", (user_hash, user_hash))
+        return [dict(r) for r in rows]
+
+    def set_request_status(self, rid: int, status: str, answer: str | None) -> None:
+        self._x("UPDATE feature_requests SET status=?, answer=? WHERE id=?", (status, answer, rid))
+
+    def admin_stats(self) -> dict:
+        now = time.time()
+        q = lambda sql, a=(): [dict(r) for r in self._all(sql, a)]  # noqa: E731
+        return {
+            "users_total": self._one("SELECT COUNT(DISTINCT email) n FROM grants")["n"],
+            "users_web_7d": self._one("SELECT COUNT(DISTINCT email) n FROM audit WHERE client LIKE 'Web%' AND ts > ?",
+                                      (now - 7 * 86400,))["n"],
+            "searches_today": self._one("SELECT COUNT(*) n FROM search_log WHERE ts > ?", (now - 86400,))["n"],
+            "searches_7d": self._one("SELECT COUNT(*) n FROM search_log WHERE ts > ?", (now - 7 * 86400,))["n"],
+            "top_queries": q("SELECT lower(query) query, COUNT(*) n FROM search_log WHERE ts > ? GROUP BY lower(query) "
+                             "ORDER BY n DESC LIMIT 15", (now - 30 * 86400,)),
+            "zero_hits": q("SELECT lower(query) query, COUNT(*) n FROM search_log WHERE ts > ? AND hits = 0 "
+                           "GROUP BY lower(query) ORDER BY n DESC LIMIT 15", (now - 30 * 86400,)),
+            "feedback": q("SELECT ts, kind, query, rating, comment FROM feedback ORDER BY rating ASC, ts DESC LIMIT 50"),
+            "feedback_counts": q("SELECT rating, COUNT(*) n FROM feedback WHERE ts > ? GROUP BY rating",
+                                 (now - 30 * 86400,)),
+            "ai_cost": q("SELECT date(ts, 'unixepoch') day, COUNT(*) answers, ROUND(SUM(cost_usd), 3) usd "
+                         "FROM ai_usage WHERE ts > ? GROUP BY day ORDER BY day DESC", (now - 30 * 86400,)),
+            "ai_cost_total_30d": self._one("SELECT ROUND(COALESCE(SUM(cost_usd),0), 2) usd FROM ai_usage WHERE ts > ?",
+                                           (now - 30 * 86400,))["usd"],
+        }
 
     # -- KI-Verbrauch (fuer Kontingente und spaetere Abrechnung) -------------
     def add_ai_usage(self, email: str, *, kind: str, model: str, in_tokens: int, out_tokens: int, cache_read: int,

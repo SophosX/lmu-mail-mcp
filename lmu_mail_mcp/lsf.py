@@ -6,6 +6,7 @@ Anmeldung: HIS-LSF-Formular (Felder asdf/fdsa) oder Shibboleth (LMU-Login) - bei
 
 from __future__ import annotations
 
+import datetime as dt
 import html
 import logging
 import re
@@ -211,33 +212,58 @@ class LsfService:
         return {"path": path, "report": True, "content_type": ctype, "text": text[:max_chars],
                 "text_truncated": len(text) > max_chars}
 
+    def _find_report(self, c: LsfClient, program: str | None, report: str | None):
+        """Notenspiegel -> Studiengang (Standard: Medizin) -> Bericht (Standard: Leistungsuebersicht).
+        -> (Studiengang, [Studiengaenge], (Pfad, Berichtstitel), [Berichtstitel])"""
+        start = c.get("/qisserver/rds?state=user&type=0")
+        m = re.search(r'href="([^"]*state=htmlbesch[^"]*subitem=notenspiegel[^"]*)"', start.text)
+        if not m:
+            raise LsfError("Notenspiegel im LSF nicht gefunden.")
+        ns = c.get(html.unescape(m.group(1)).replace(self.base, ""))
+        progs = [(html.unescape(h).replace(self.base, ""), _clean(t)) for h, t in
+                 re.findall(r'<a[^>]+href="([^"]*state=htmlbesch[^"]*next=list\.vm[^"]*)"[^>]*>(.*?)</a>', ns.text,
+                            re.S)]
+        if not progs:
+            raise LsfError("Keine Studiengaenge im Notenspiegel gefunden.")
+        want = (program or "medizin").lower()
+        prog = next((p for p in progs if want in p[1].lower()), progs[0])
+        page = c.get(prog[0])
+        reports = [(html.unescape(h).replace(self.base, ""), _clean(t)) for h, t in
+                   re.findall(r'<a[^>]+href="([^"]*state=hisreports[^"]*)"[^>]*>(.*?)</a>', page.text, re.S)]
+        # Berichtstitel stehen oft VOR dem Link -> Text rund um den Link
+        if reports and not any(t for _h, t in reports):
+            labels = re.findall(r'([^<>]{4,120})\s*(?:<[^>]+>\s*)*<a[^>]+href="[^"]*state=hisreports', page.text)
+            reports = [(h, _clean(labels[i]) if i < len(labels) else "") for i, (h, _t) in enumerate(reports)]
+        if not reports:
+            raise LsfError("Keine Berichte fuer diesen Studiengang gefunden.")
+        wantr = (report or "leistungs").lower()
+        rep = next((r for r in reports if r[1].lower() == wantr), None) or \
+            next((r for r in reports if wantr in r[1].lower()), reports[0])
+        return prog[1], [p[1] for p in progs], rep, [r[1] for r in reports]
+
     def grades(self, ctx, program: str | None = None, report: str | None = None, max_chars: int = 40000) -> dict:
         """Notenspiegel: Studiengang waehlen (Standard: Medizin) und Bericht lesen (Standard: Leistungsuebersicht)."""
         def fn(c: LsfClient):
-            start = c.get("/qisserver/rds?state=user&type=0")
-            m = re.search(r'href="([^"]*state=htmlbesch[^"]*subitem=notenspiegel[^"]*)"', start.text)
-            if not m:
-                raise LsfError("Notenspiegel im LSF nicht gefunden.")
-            ns = c.get(html.unescape(m.group(1)).replace(self.base, ""))
-            progs = [(html.unescape(h).replace(self.base, ""), _clean(t)) for h, t in
-                     re.findall(r'<a[^>]+href="([^"]*state=htmlbesch[^"]*next=list\.vm[^"]*)"[^>]*>(.*?)</a>', ns.text,
-                                re.S)]
-            if not progs:
-                raise LsfError("Keine Studiengaenge im Notenspiegel gefunden.")
-            want = (program or "medizin").lower()
-            prog = next((p for p in progs if want in p[1].lower()), progs[0])
-            page = c.get(prog[0])
-            reports = [(html.unescape(h).replace(self.base, ""), _clean(t)) for h, t in
-                       re.findall(r'<a[^>]+href="([^"]*state=hisreports[^"]*)"[^>]*>(.*?)</a>', page.text, re.S)]
-            # Berichtstitel stehen oft VOR dem Link -> Text rund um den Link
-            if reports and not any(t for _h, t in reports):
-                labels = re.findall(r'([^<>]{4,120})\s*(?:<[^>]+>\s*)*<a[^>]+href="[^"]*state=hisreports', page.text)
-                reports = [(h, _clean(labels[i]) if i < len(labels) else "") for i, (h, _t) in enumerate(reports)]
-            if not reports:
-                raise LsfError("Keine Berichte fuer diesen Studiengang gefunden.")
-            wantr = (report or "leistungs").lower()
-            rep = next((r for r in reports if wantr in r[1].lower()), reports[0])
+            prog, progs, rep, reports = self._find_report(c, program, report)
             res = self._report(c, rep[0], max_chars)
-            return {"program": prog[1], "programs": [p[1] for p in progs], "report": rep[1],
-                    "reports": [r[1] for r in reports], "text": res["text"], "text_truncated": res["text_truncated"]}
+            return {"program": prog, "programs": progs, "report": rep[1], "reports": reports,
+                    "download": "Jeder Bericht ist als PDF herunterladbar (Web: Knopf; Bots: lsf_download_report).",
+                    "text": res["text"], "text_truncated": res["text_truncated"]}
+        return self._run(ctx, fn)
+
+    def download_report(self, ctx, program: str | None = None, report: str | None = None,
+                        max_bytes: int = 20 * 1024 * 1024) -> tuple[str, str, bytes]:
+        """Bericht als Datei (PDF) fuer die Person selbst -> (Dateiname, Typ, Bytes)."""
+        def fn(c: LsfClient):
+            _prog, _progs, rep, _reports = self._find_report(c, program, report)
+            if not c.s.logged_in:
+                c._login()
+            status, _url, ctype, _name, data = c.s.http.download(c.s.base + rep[0], max_bytes)
+            if status != 200 or not data:
+                raise LsfError(f"Bericht nicht abrufbar (HTTP {status}).")
+            is_pdf = data[:5] == b"%PDF-"
+            if not is_pdf and "pdf" not in (ctype or ""):
+                raise LsfError("Das LSF hat statt des Berichts eine Webseite geliefert - bitte spaeter erneut versuchen.")
+            title = re.sub(r"[^\w äöüÄÖÜß()\-.,]", "", rep[1] or "Bericht").strip()[:90] or "Bericht"
+            return f"LSF {title} {dt.date.today().isoformat()}.pdf", "application/pdf", data
         return self._run(ctx, fn)

@@ -44,7 +44,7 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export type AiStatus = { available: boolean; enabled: boolean; consent: boolean; personal: boolean; used_today: number; limit: number };
 export type SourcesStatus = { telegram: boolean; telegram_linked: boolean; altfragen: boolean; oc: boolean; lsf: boolean };
-export type Me = { email: string; name: string; oc_access: boolean; ai: AiStatus; sources?: SourcesStatus };
+export type Me = { email: string; name: string; oc_access: boolean; ai: AiStatus; sources?: SourcesStatus; admin?: boolean };
 
 export type WissenHit = {
   source: string; // "Web (oeffentlich)" | "OC (intern)" | "Moodle" | "Altfragen"
@@ -65,7 +65,7 @@ export type WissenHit = {
   upcoming_dates?: string[];
 };
 
-export type AiAction = { type: "ansehen" | "herunterladen" | "lernen" | "quiz" | "zusammenfassen" | "altfragen" | "oeffnen" | "quellen"; label: string; url?: string; title?: string; external?: boolean; topic?: string; scope?: string };
+export type AiAction = { type: "ansehen" | "herunterladen" | "lernen" | "quiz" | "zusammenfassen" | "altfragen" | "oeffnen" | "quellen" | "lsf_bericht"; label: string; url?: string; title?: string; external?: boolean; topic?: string; scope?: string; report?: string };
 export type AiActions = { actions: AiAction[]; followups: string[] };
 export type LearnResult = {
   titel?: string; url: string; mode: string; cached: boolean;
@@ -125,6 +125,28 @@ export type SyncStatus = {
   drive: { state: string; files: number; last_update: string | null };
 };
 
+export type OvEvent = { date: string; weekday?: string; start?: string; end?: string; title: string; location?: string; status?: string };
+export type OvFrist = { titel: string; date: string; days_left: number; text: string; url: string; source_title: string; scope: string };
+export type OvExam = { date: string; days_left: number; start?: string; title: string; location?: string };
+export type OvMoodle = { name: string; course?: string; type?: string; time?: string; url?: string };
+export type OvNews = { title: string; course: string; date: string; url: string; snippet: string };
+export type Overview = {
+  today: string;
+  stage: { key: string | null; label: string | null; source: "gewählt" | "erkannt" | null; detected: string | null; detected_label: string | null; evidence: string[] };
+  stages: { key: string; label: string }[];
+  next: OvEvent[]; exams: OvExam[]; moodle: OvMoodle[]; fristen: OvFrist[]; news: OvNews[];
+  links: { titel: string; url: string }[]; notes: string[]; generated: string;
+};
+export type FeatureRequest = { id: number; ts: number; title: string; body: string; status: string; answer: string | null; mine: number; votes: number; voted: number };
+export type AdminStats = {
+  users_total: number; users_web_7d: number; searches_today: number; searches_7d: number;
+  top_queries: { query: string; n: number }[]; zero_hits: { query: string; n: number }[];
+  feedback: { ts: number; kind: string; query: string; rating: number; comment: string }[];
+  feedback_counts: { rating: number; n: number }[];
+  ai_cost: { day: string; answers: number; usd: number }[]; ai_cost_total_30d: number;
+  requests: FeatureRequest[];
+};
+
 export const api = {
   me: () => req<Me>("/api/web/me"),
   login: (email: string, password: string) =>
@@ -143,8 +165,20 @@ export const api = {
   aiSettings: (enabled: boolean) =>
     req<{ ok: boolean; ai: AiStatus }>("/api/web/ai/settings", { method: "POST", body: JSON.stringify({ enabled }) }),
   fileUrl: (url: string) => `/api/web/file?${new URLSearchParams({ url })}`,
+  lsfReportUrl: (name: string) => `/api/web/lsf/report?${new URLSearchParams({ name })}`,
   zipUrl: (urls: string[]) => `/api/web/files.zip?${new URLSearchParams(urls.map((u) => ["url", u]))}`,
   learn: (url: string, mode: string) => req<LearnResult>(`/api/web/learn?${new URLSearchParams({ url, mode })}`),
+  overview: (refresh = false) => req<Overview>(`/api/web/overview${refresh ? "?refresh=1" : ""}`),
+  setStage: (stage: string) => req<{ ok: boolean }>("/api/web/stage", { method: "POST", body: JSON.stringify({ stage }) }),
+  feedback: (f: { kind: string; query: string; rating: number; comment?: string; ref?: string }) =>
+    req<{ ok: boolean }>("/api/web/feedback", { method: "POST", body: JSON.stringify(f) }),
+  requests: () => req<{ requests: FeatureRequest[] }>("/api/web/requests"),
+  addRequest: (title: string, body: string) =>
+    req<{ ok: boolean; id: number }>("/api/web/requests", { method: "POST", body: JSON.stringify({ title, body }) }),
+  vote: (id: number) => req<{ ok: boolean; voted: boolean }>("/api/web/requests/vote", { method: "POST", body: JSON.stringify({ id }) }),
+  admin: () => req<AdminStats>("/api/web/admin"),
+  adminRequest: (id: number, status: string, answer: string) =>
+    req<{ ok: boolean }>("/api/web/admin/request", { method: "POST", body: JSON.stringify({ id, status, answer }) }),
   attachmentUrl: (folder: string, uid: number, index: number) =>
     `/api/web/mail/attachment?${new URLSearchParams({ folder, uid: String(uid), index: String(index) })}`,
 };

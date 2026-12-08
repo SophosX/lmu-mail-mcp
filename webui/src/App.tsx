@@ -8,6 +8,8 @@ import { Login } from "./pages/Login";
 import { MailPage } from "./pages/Mail";
 import { SearchPage } from "./pages/Search";
 import { SourcesPage } from "./pages/Sources";
+import { WishesPage } from "./pages/Wishes";
+import { AdminPage } from "./pages/Admin";
 
 export default function App() {
   const [me, setMe] = useState<Me | null | undefined>(undefined);
@@ -40,6 +42,8 @@ export default function App() {
     case "/mail": return <MailPage {...props} />;
     case "/quellen": return <SourcesPage {...props} />;
     case "/lernen": return <LearnPage {...props} />;
+    case "/wuensche": return <WishesPage {...props} />;
+    case "/admin": return <AdminPage {...props} />;
     default: return <SearchPage {...props} setMe={setMeSafe} />;
   }
 }

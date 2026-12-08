@@ -1,5 +1,6 @@
 import { CalendarDays, CheckCircle2, CircleDashed, ExternalLink, Loader2, Lock, RefreshCw, Share2, ShieldCheck, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
+import { LsfReportButton } from "../components/ActionBar";
 import { Header } from "../components/Header";
 import { SourceIcon, type SourceKey } from "../components/SourceIcon";
 import { Badge } from "../components/ui/badge";
@@ -177,6 +178,12 @@ export function SourcesPage({ me, onLogout }: { me: Me; onLogout: () => void }) 
               <p>Offizieller Notenspiegel des Prüfungsamts – die KI liest ihn bei Notenfragen live (über dein Uni-VPN).</p>
               {s.lsf?.last_check && <Row label="zuletzt verbunden" value={fmtAgo(s.lsf.last_check)} />}
               {(s.lsf?.programs ?? []).map((p) => <div key={p} className="truncate pl-2 text-xs text-zinc-500">· {p}</div>)}
+              <div className="flex flex-wrap gap-2 pt-1">
+                {[["Bescheinigung über Leistungsnachweise", "Bescheinigung (PDF)"], ["Leistungsübersicht", "Leistungsübersicht (PDF)"]].map(([r, l]) => (
+                  <LsfReportButton key={r} report={r} label={l}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-1 text-xs font-medium text-zinc-700 transition hover:border-accent-300 hover:bg-accent-50 hover:text-accent-700 disabled:opacity-70 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300" />
+                ))}
+              </div>
             </SourceCard>
 
             <SourceCard k="drive" title="Studi-Drive" shared="geteilt"
