@@ -96,6 +96,17 @@ export function SourcesPage({ me, onLogout }: { me: Me; onLogout: () => void }) 
             {busy === "all" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Alles aktualisieren
           </Button>
         </div>
+        {s && (s.telegram.state !== "ok" || s.altfragen.state !== "ok") && (
+          <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border border-amber-200 bg-amber-50/70 px-5 py-3.5 text-sm text-amber-900 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-100">
+            <span className="font-semibold">Noch nicht verbunden:</span>
+            {s.telegram.state !== "ok" && (
+              <button onClick={connectTelegram} className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-white px-3 py-1 text-xs font-semibold text-cyan-700 shadow-sm hover:bg-cyan-50 dark:bg-zinc-900 dark:text-cyan-300">
+                <ExternalLink className="h-3 w-3" /> Telegram verbinden
+              </button>
+            )}
+            {s.altfragen.state !== "ok" && <span className="text-xs">Altfragen (docsdocs) – Anbindung noch nicht verfügbar</span>}
+          </div>
+        )}
         {notes.length > 0 && (
           <div className="mt-6 animate-fade-in space-y-1 rounded-2xl bg-accent-50 px-5 py-4 text-sm text-accent-900 dark:bg-accent-500/10 dark:text-accent-200">
             {notes.map((n, i) => <p key={i}>{n}</p>)}
@@ -151,11 +162,11 @@ export function SourcesPage({ me, onLogout }: { me: Me; onLogout: () => void }) 
             </SourceCard>
 
             <SourceCard k="altfragen" title="Altfragen" shared="privat"
-              status={<Status tone={s.altfragen.state === "ok" ? "green" : "neutral"}>{s.altfragen.state === "ok" ? "freigeschaltet" : "nicht verfügbar"}</Status>}>
+              status={<Status tone={s.altfragen.state === "ok" ? "green" : "amber"}>{s.altfragen.state === "ok" ? "freigeschaltet" : "noch nicht angebunden"}</Status>}>
               {s.altfragen.state === "ok" ? <>
                 <Row label="Fragen" value={s.altfragen.questions.toLocaleString("de-DE")} />
                 <Row label="Fächer" value={s.altfragen.subjects} />
-              </> : <p>Altfragen sind nur mit persönlicher Freigabe verfügbar.</p>}
+              </> : <p>Altfragen aus <b>docsdocs</b> sind für dich noch nicht angebunden. Bis dahin: Lernkarten und Quiz aus Folien und Zusammenfassungen über die KI.</p>}
             </SourceCard>
 
             <SourceCard k="lsf" title="LSF (Notenspiegel)" shared="privat"

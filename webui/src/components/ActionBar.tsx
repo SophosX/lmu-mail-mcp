@@ -1,18 +1,19 @@
-import { BookOpenCheck, CalendarPlus, Download, ExternalLink, Eye, FileArchive, FileText, Layers, ListChecks, ScrollText, Search } from "lucide-react";
+import { BookOpenCheck, CalendarPlus, Download, ExternalLink, Eye, FileArchive, FileText, Layers, ListChecks, Plug, ScrollText, Search } from "lucide-react";
 import type { AiAction, AiActions, TimelineItem } from "../lib/api";
 import { api } from "../lib/api";
 import { downloadIcs } from "../lib/ics";
 import { navigate } from "../lib/router";
 import { docHref } from "./Results";
 
-const ICON = { ansehen: Eye, herunterladen: Download, lernen: Layers, quiz: ListChecks, zusammenfassen: FileText, altfragen: ScrollText, oeffnen: ExternalLink };
-const DEFAULT_LABEL = { ansehen: "Ansehen", herunterladen: "Herunterladen", lernen: "Lernkarten", quiz: "Quiz", zusammenfassen: "Zusammenfassen", altfragen: "Altfragen üben", oeffnen: "Öffnen" };
+const ICON = { ansehen: Eye, herunterladen: Download, lernen: Layers, quiz: ListChecks, zusammenfassen: FileText, altfragen: ScrollText, oeffnen: ExternalLink, quellen: Plug };
+const DEFAULT_LABEL = { ansehen: "Ansehen", herunterladen: "Herunterladen", lernen: "Lernkarten", quiz: "Quiz", zusammenfassen: "Zusammenfassen", altfragen: "Altfragen üben", oeffnen: "Öffnen", quellen: "Quellen verbinden" };
 
 export function learnHref(url: string, mode: string) {
   return `/lernen?${new URLSearchParams({ url, mode })}`;
 }
 
 function go(a: AiAction, q: string) {
+  if (a.type === "quellen") return navigate("/quellen");
   if (a.type === "altfragen") return navigate(`/?${new URLSearchParams({ q: a.topic || q, f: "altfragen" })}`);
   if (!a.url) return;
   if (a.type === "herunterladen") { location.href = api.fileUrl(a.url); return; }

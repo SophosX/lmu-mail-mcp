@@ -43,7 +43,8 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export type AiStatus = { available: boolean; enabled: boolean; consent: boolean; personal: boolean; used_today: number; limit: number };
-export type Me = { email: string; name: string; oc_access: boolean; ai: AiStatus };
+export type SourcesStatus = { telegram: boolean; telegram_linked: boolean; altfragen: boolean; oc: boolean; lsf: boolean };
+export type Me = { email: string; name: string; oc_access: boolean; ai: AiStatus; sources?: SourcesStatus };
 
 export type WissenHit = {
   source: string; // "Web (oeffentlich)" | "OC (intern)" | "Moodle" | "Altfragen"
@@ -64,7 +65,7 @@ export type WissenHit = {
   upcoming_dates?: string[];
 };
 
-export type AiAction = { type: "ansehen" | "herunterladen" | "lernen" | "quiz" | "zusammenfassen" | "altfragen" | "oeffnen"; label: string; url?: string; title?: string; external?: boolean; topic?: string; scope?: string };
+export type AiAction = { type: "ansehen" | "herunterladen" | "lernen" | "quiz" | "zusammenfassen" | "altfragen" | "oeffnen" | "quellen"; label: string; url?: string; title?: string; external?: boolean; topic?: string; scope?: string };
 export type AiActions = { actions: AiAction[]; followups: string[] };
 export type LearnResult = {
   titel?: string; url: string; mode: string; cached: boolean;

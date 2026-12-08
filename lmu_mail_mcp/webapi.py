@@ -162,7 +162,20 @@ class WebApi:
         g, ctx = self._session(request)
         name = (g.sender_name or g.email.split("@")[0].split(".")[-1]).strip()
         return self._json({"email": g.email, "name": name, "oc_access": bool(self.store.get_flag(g.email, "oc_ok")),
-                           "ai": self._ai_status(g.email)})
+                           "ai": self._ai_status(g.email), "sources": self._sources_status(g.email)})
+
+    def _sources_status(self, email: str) -> dict:
+        """Welche persoenlichen Quellen sind verbunden? (fuer Hinweise in Suche, KI und Quellen-Seite)"""
+        email = email.lower()
+        tg = self.store.tg_account(email)
+        tg_ok = bool(self.cfg.enable_telegram and self.app.tg.available() and tg and tg["enc_session"]
+                     and self.store.tg_chats(email))
+        with self.app.wissen._lock:
+            own_af = self.app.wissen.db.execute("SELECT 1 FROM docs WHERE scope=? LIMIT 1",
+                                                (f"altfragen:{email}",)).fetchone()
+        af_ok = bool(own_af) or any(x.startswith("altfragen:") for x in self.app.wissen.shared_scopes(email))
+        return {"telegram": tg_ok, "telegram_linked": bool(tg and tg["enc_session"]), "altfragen": af_ok,
+                "oc": bool(self.store.get_flag(email, "oc_ok")), "lsf": bool(self.store.get_flag(email, "lsf_ok"))}
 
     def _ai_status(self, email: str) -> dict:
         used = self.store.ai_usage_since(email, _day_start())
@@ -288,12 +301,16 @@ class WebApi:
         except ValueError:
             return None
         by_n = {s["n"] if "n" in s else i: s for i, s in enumerate(sources, 1)}
-        allowed = {"ansehen", "herunterladen", "lernen", "quiz", "zusammenfassen", "altfragen", "oeffnen"}
+        allowed = {"ansehen", "herunterladen", "lernen", "quiz", "zusammenfassen", "altfragen", "oeffnen", "quellen"}
         acts = []
         for a in (data.get("aktionen") or [])[:5]:
             if not isinstance(a, dict) or a.get("typ") not in allowed:
                 continue
             label = str(a.get("label") or "")[:40].strip()
+            if a["typ"] == "quellen":
+                if "altfrage" not in label.lower() and "docsdocs" not in label.lower():   # nicht selbst verbindbar
+                    acts.append({"type": "quellen", "label": label or "Quellen verbinden"})
+                continue
             if a["typ"] == "altfragen":
                 acts.append({"type": "altfragen", "label": label or "Altfragen üben",
                              "topic": str(a.get("thema") or "")[:60]})
@@ -471,7 +488,13 @@ class WebApi:
                 yield _sse("fail", {"error": f"Tageskontingent von {self.cfg.ai_daily_limit} KI-Antworten erreicht "
                                               f"- die normale Suche funktioniert weiter."})
                 return
-            prompt = kim.build_prompt(q, sources, timeline, today, history)
+            st = self._sources_status(email)
+            status = ("Status der Quellen dieser Person: Telegram " + ("verbunden" if st["telegram"] else
+                      ("verbunden, aber keine Gruppe freigegeben" if st["telegram_linked"] else "NICHT verbunden"))
+                      + "; Altfragen (docsdocs) " + ("verfügbar" if st["altfragen"] else "NICHT angebunden")
+                      + "; OC " + ("verbunden" if st["oc"] else "noch nicht geprüft")
+                      + "; LSF " + ("verbunden" if st["lsf"] else "noch nicht geprüft") + ".")
+            prompt = kim.build_prompt(q, sources, timeline, today, history, status)
             text = []
             web_sources: list[dict] = []
             tail = {"buf": "", "hold": False, "actions": ""}

@@ -234,6 +234,19 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
 
       <main className="mx-auto grid max-w-6xl gap-12 px-4 pb-24 pt-7 sm:px-6 lg:grid-cols-[minmax(0,1fr)_290px]">
         <div className="min-w-0 max-w-[680px]">
+          {filter === "alle" && me.sources && /telegram|gruppe|chat/i.test(q) && !me.sources.telegram && (
+            <div className="mb-5 flex flex-wrap items-center gap-3 rounded-2xl border border-cyan-200 bg-cyan-50/70 px-4 py-3 text-sm text-cyan-900 dark:border-cyan-500/20 dark:bg-cyan-500/10 dark:text-cyan-100">
+              <MessageCircle className="h-4 w-4 shrink-0" />
+              <span className="flex-1">{me.sources.telegram_linked ? "Telegram ist verbunden, aber noch keine Gruppe freigegeben – wähle unter Quellen, welche Gruppen durchsucht werden dürfen." : "Dein Telegram ist noch nicht verbunden – dann kann studi. deine Gruppen nicht durchsuchen."}</span>
+              <button onClick={() => navigate("/quellen")} className="cursor-pointer rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-cyan-700">{me.sources.telegram_linked ? "Gruppen freigeben" : "Telegram verbinden"}</button>
+            </div>
+          )}
+          {filter === "alle" && me.sources && /altfrage|docsdocs|klausurfrage|altklausur/i.test(q) && !me.sources.altfragen && (
+            <div className="mb-5 flex items-center gap-3 rounded-2xl border border-violet-200 bg-violet-50/70 px-4 py-3 text-sm text-violet-900 dark:border-violet-500/20 dark:bg-violet-500/10 dark:text-violet-100">
+              <ScrollText className="h-4 w-4 shrink-0" />
+              <span>Altfragen (docsdocs) sind für dich noch nicht angebunden. Als Alternative kann dir die KI Lernkarten und ein Quiz aus Folien oder Zusammenfassungen erstellen.</span>
+            </div>
+          )}
           {filter === "alle" && (
             <AiAnswer q={q} ai={me.ai} onCited={setCited} onActions={setActs} onPersonal={setPersonalAi}
               footer={res ? <ActionBar acts={acts} q={q} timeline={res.timeline ?? []} files={fileIntent ? files : []} aiOn /> : null} />
