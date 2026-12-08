@@ -14,7 +14,8 @@ import { api, ApiError, type AiActions, type Me, type SearchResult, type SyncSta
 import { navigate, useLocation } from "../lib/router";
 import { cn, queryTerms } from "../lib/utils";
 
-type Cat = { title: string; icon: typeof Sparkles; tint: string; need?: "altfragen" | "telegram"; q: string[] };
+type Need = "altfragen" | "telegram";
+type Cat = { title: string; icon: typeof Sparkles; tint: string; need?: Need; q: (string | { t: string; need: Need; alt: string })[] };
 const CATEGORIES: Cat[] = [
   { title: "Noten & Prüfungen", icon: Award, tint: "text-indigo-600 bg-indigo-50 dark:bg-indigo-500/10 dark:text-indigo-300",
     q: ["Welche Noten habe ich in Modul 23?", "Wann ist meine nächste Klausur?"] },
@@ -27,13 +28,24 @@ const CATEGORIES: Cat[] = [
   { title: "Dateien & Zusammenfassungen", icon: FolderOpen, tint: "text-amber-600 bg-amber-50 dark:bg-amber-500/10 dark:text-amber-300",
     q: ["Seminarfolien Psychiatrie", "Zusammenfassung Kardio aus dem Studi-Drive"] },
   { title: "Mail & Telegram", icon: Mail, tint: "text-rose-600 bg-rose-50 dark:bg-rose-500/10 dark:text-rose-300",
-    q: ["Was hat mir das Prüfungsamt geschrieben?", "Was wurde in der Telegram-Gruppe zur Klausur gesagt?"] },
+    q: ["Was hat mir das Prüfungsamt geschrieben?",
+      { t: "Was wurde in der Telegram-Gruppe zur Klausur gesagt?", need: "telegram", alt: "Hat mir jemand wegen der Famulatur geschrieben?" }] },
   { title: "Studienorganisation", icon: Stethoscope, tint: "text-sky-600 bg-sky-50 dark:bg-sky-500/10 dark:text-sky-300",
     q: ["Wie melde ich mich fürs PJ an?", "Famulatur im Ausland anrechnen lassen"] },
   { title: "Fachfragen", icon: Sparkles, tint: "text-cyan-600 bg-cyan-50 dark:bg-cyan-500/10 dark:text-cyan-300",
     q: ["Nebenwirkungen von Amiodaron", "Welche Autoantikörper sind typisch für Lupus?"] },
 ];
-export const PLACEHOLDERS = CATEGORIES.flatMap((c) => c.q);
+/** Nur Beispiele, die fuer diese Person auch funktionieren (keine Altfragen/Telegram ohne Anbindung). */
+function has(me: Me, n: Need) {
+  return n === "altfragen" ? !!me.sources?.altfragen : !!me.sources?.telegram;
+}
+export function categoriesFor(me: Me) {
+  return CATEGORIES.filter((c) => !c.need || has(me, c.need))
+    .map((c) => ({ ...c, q: c.q.map((x) => (typeof x === "string" ? x : has(me, x.need) ? x.t : x.alt)) }));
+}
+export function placeholdersFor(me: Me) {
+  return categoriesFor(me).flatMap((c) => c.q);
+}
 
 type Filter = "alle" | SourceKey;
 
@@ -74,7 +86,7 @@ function Home({ me, onLogout, onSearch }: { me: Me; onLogout: () => void; onSear
         <p className="mt-3 text-center text-zinc-500 dark:text-zinc-400">
           {first ? `Hallo ${first}! ` : ""}Frag alles rund ums Studium – Noten, Stundenplan, Lernen, Dateien, Mails.
         </p>
-        <div className="mt-8 w-full max-w-2xl"><SearchBox onSubmit={onSearch} autoFocus placeholders={PLACEHOLDERS} /></div>
+        <div className="mt-8 w-full max-w-2xl"><SearchBox onSubmit={onSearch} autoFocus placeholders={placeholdersFor(me)} /></div>
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
           <ModeToggle ai={me.ai} />
           <Link to="/fuer-dich" className="inline-flex items-center gap-1.5 rounded-full bg-zinc-100/80 px-3.5 py-1.5 text-[13px] text-zinc-500 transition hover:bg-accent-50 hover:text-accent-700 dark:bg-zinc-900 dark:hover:bg-accent-500/10 dark:hover:text-accent-200">
@@ -83,7 +95,7 @@ function Home({ me, onLogout, onSearch }: { me: Me; onLogout: () => void; onSear
         </div>
         <h2 className="mt-10 w-full text-[15px] font-semibold tracking-tight">Das kannst du fragen</h2>
         <div className="mt-3 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
-          {CATEGORIES.filter((c) => !c.need || (c.need === "altfragen" ? sync?.altfragen.state === "ok" : sync?.telegram.state === "ok"))
+          {categoriesFor(me)
             .map((c) => (
               <div key={c.title} className="group rounded-2xl border border-zinc-200/80 bg-white/70 p-4 text-left backdrop-blur transition hover:border-zinc-300 hover:shadow-[0_4px_20px_-8px_rgba(0,0,0,0.12)] dark:border-zinc-800 dark:bg-zinc-900/50 dark:hover:border-zinc-700">
                 <div className="mb-2.5 flex items-center gap-2.5">
