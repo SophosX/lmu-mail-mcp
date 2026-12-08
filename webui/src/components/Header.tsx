@@ -1,4 +1,4 @@
-import { BarChart3, CalendarClock, Lightbulb, Lock, LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
+import { BarChart3, Bot, CalendarClock, Lightbulb, Lock, LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, type Me } from "../lib/api";
 import { useLocation } from "../lib/router";
@@ -26,6 +26,7 @@ export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () 
     { to: "/", label: "Suche", icon: Search, active: path === "/" },
     { to: "/fuer-dich", label: "Für dich", icon: CalendarClock, active: path === "/fuer-dich" },
     { to: "/quellen", label: "Quellen", icon: RefreshCw, active: path === "/quellen" },
+    { to: "/assistenten", label: "KI-Assistenten", icon: Bot, active: path === "/assistenten" },
     { to: "/wuensche", label: "Feedback & Wünsche", icon: Lightbulb, active: path === "/wuensche" },
     ...(me.admin ? [{ to: "/admin", label: "Dashboard", icon: BarChart3, active: path === "/admin" }] : []),
   ];
@@ -88,6 +89,17 @@ export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () 
           )}
         </div>
       </div>
+      {!bare && (
+        <nav className="flex gap-1 overflow-x-auto px-3 pb-2 sm:hidden" aria-label="Bereiche">
+          {nav.map((n) => (
+            <Link key={n.to} to={n.to}
+              className={cn("flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[13px] font-medium transition-colors",
+                n.active ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300")}>
+              <n.icon className="h-3.5 w-3.5" /> {n.label}
+            </Link>
+          ))}
+        </nav>
+      )}
     </header>
   );
 }

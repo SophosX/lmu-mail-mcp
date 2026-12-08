@@ -10,6 +10,7 @@ import { SearchPage } from "./pages/Search";
 import { SourcesPage } from "./pages/Sources";
 import { WishesPage } from "./pages/Wishes";
 import { ForYouPage } from "./pages/ForYou";
+import { AssistantsPage } from "./pages/Assistants";
 import { AdminPage } from "./pages/Admin";
 
 export default function App() {
@@ -44,6 +45,7 @@ export default function App() {
     case "/quellen": return <SourcesPage {...props} />;
     case "/lernen": return <LearnPage {...props} />;
     case "/fuer-dich": return <ForYouPage {...props} />;
+    case "/assistenten": return <AssistantsPage {...props} />;
     case "/wuensche": return <WishesPage {...props} />;
     case "/admin": return <AdminPage {...props} />;
     default: return <SearchPage {...props} setMe={setMeSafe} />;

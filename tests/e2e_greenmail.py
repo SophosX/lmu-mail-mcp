@@ -444,6 +444,19 @@ def web_test():
           "unbekannter Abschnitt abgelehnt")
     w.post("/api/web/stage", json={"stage": ""}, headers={**ck, "X-Studi": "1"})
     check(app.store.get_pref(USER, "stage") is None, "Abschnitt zuruecksetzen = automatisch")
+    # KI-Assistenten: eigene Bot-Verbindungen sehen + trennen (keine Web-Sitzungen, keine fremden)
+    con = w.get("/api/web/connections", headers=ck).json()
+    check(con.get("mcp_url", "").endswith("/mcp") and all(c["kind"] != "web" for c in con["connections"]),
+          "Verbindungen: Adresse + nur Bots", str(con)[:200])
+    bots = [g for g in app.store.list_grants(USER) if g.kind != "web"]
+    if bots:
+        r = w.post("/api/web/connections/revoke", json={"id": bots[0].id}, headers={**ck, "X-Studi": "1"})
+        check(r.status_code == 200 and not app.store.get_grant(bots[0].id), "Bot-Verbindung trennen")
+    webg = [g for g in app.store.list_grants(USER) if g.kind == "web"][0]
+    r = w.post("/api/web/connections/revoke", json={"id": webg.id}, headers={**ck, "X-Studi": "1"})
+    check(r.status_code == 404 and app.store.get_grant(webg.id), "eigene Web-Sitzung nicht ueber diese Route trennbar")
+    check(w.post("/api/web/connections/revoke", json={"id": "gibtsnicht"}, headers={**ck, "X-Studi": "1"})
+          .status_code == 404, "fremde/unbekannte Verbindung: 404")
     # Feedback, Wuensche, Stimmen, Dashboard
     r = w.post("/api/web/feedback", json={"kind": "answer", "query": "Testfrage", "rating": -1, "comment": "fehlt"},
                headers={**ck, "X-Studi": "1"})

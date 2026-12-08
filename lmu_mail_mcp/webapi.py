@@ -126,6 +126,8 @@ class WebApi:
             ("/api/web/lsf/report", ["GET"], self._wrap(self.lsf_report)),
             ("/api/web/overview", ["GET"], self._wrap(self.overview)),
             ("/api/web/feedback", ["POST"], self._wrap(self.feedback)),
+            ("/api/web/connections", ["GET"], self._wrap(self.connections)),
+            ("/api/web/connections/revoke", ["POST"], self._wrap(self.revoke_connection)),
             ("/api/web/requests", ["GET", "POST"], self._wrap(self.requests)),
             ("/api/web/requests/vote", ["POST"], self._wrap(self.vote)),
             ("/api/web/admin", ["GET"], self._wrap(self.admin)),
@@ -724,6 +726,28 @@ class WebApi:
             raise ApiError(400, "Unbekannter Abschnitt.")
         self.store.set_pref(g.email, "stage", key or None)       # leer = wieder automatisch erkennen
         self._overview.pop(g.email.lower(), None)
+        return self._json({"ok": True})
+
+    # ------------------------------------------------------------------ KI-Assistenten (MCP-Verbindungen)
+    async def connections(self, request: Request) -> Response:
+        """Eigene Bot-/Connector-Verbindungen (OAuth, API-Schluessel) - ohne die Web-Sitzungen von studi."""
+        g, _ctx = self._session(request)
+        rows = [{"id": x.id, "label": x.label, "kind": "API-Schlüssel" if x.kind == "apikey" else "Connector (OAuth)",
+                 "scopes": x.scopes, "created": _fmt_ts(x.created), "last_used": _fmt_ts(x.last_used),
+                 "expires": _fmt_ts(x.expires)}
+                for x in self.store.list_grants(g.email) if x.kind not in ("web",)]
+        return self._json({"mcp_url": self.cfg.mcp_url, "konto_url": self.cfg.public_url.rstrip("/") + "/konto",
+                           "connections": rows})
+
+    async def revoke_connection(self, request: Request) -> Response:
+        g, _ctx = self._session(request)
+        body = await request.json()
+        target = self.store.get_grant(str(body.get("id") or ""))
+        if not target or target.email.lower() != g.email.lower() or target.kind == "web":
+            raise ApiError(404, "Verbindung nicht gefunden.")
+        self.store.delete_grant(target.id)
+        self.store.audit(email=g.email, grant_id=target.id, client="Web (studi)", action="revoked",
+                         detail=target.label)
         return self._json({"ok": True})
 
     # ------------------------------------------------------------------ Feedback, Wuensche, Betreiber-Dashboard

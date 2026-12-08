@@ -137,6 +137,7 @@ export type Overview = {
   next: OvEvent[]; exams: OvExam[]; moodle: OvMoodle[]; fristen: OvFrist[]; news: OvNews[];
   links: { titel: string; url: string }[]; notes: string[]; generated: string;
 };
+export type Connection = { id: string; label: string; kind: string; scopes: string[]; created: string | null; last_used: string | null; expires: string | null };
 export type FeatureRequest = { id: number; ts: number; title: string; body: string; status: string; answer: string | null; mine: number; votes: number; voted: number };
 export type AdminStats = {
   users_total: number; users_web_7d: number; searches_today: number; searches_7d: number;
@@ -177,6 +178,8 @@ export const api = {
     req<{ ok: boolean; id: number }>("/api/web/requests", { method: "POST", body: JSON.stringify({ title, body }) }),
   vote: (id: number) => req<{ ok: boolean; voted: boolean }>("/api/web/requests/vote", { method: "POST", body: JSON.stringify({ id }) }),
   admin: () => req<AdminStats>("/api/web/admin"),
+  connections: () => req<{ mcp_url: string; konto_url: string; connections: Connection[] }>("/api/web/connections"),
+  revokeConnection: (id: string) => req<{ ok: boolean }>("/api/web/connections/revoke", { method: "POST", body: JSON.stringify({ id }) }),
   adminRequest: (id: number, status: string, answer: string) =>
     req<{ ok: boolean }>("/api/web/admin/request", { method: "POST", body: JSON.stringify({ id, status, answer }) }),
   attachmentUrl: (folder: string, uid: number, index: number) =>
