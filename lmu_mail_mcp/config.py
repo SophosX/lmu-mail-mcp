@@ -129,6 +129,7 @@ class Config:
     ai_model: str = "claude-opus-5-5"
     ai_effort: str = "low"           # Uebersicht soll schnell kommen
     ai_daily_limit: int = 40         # Antworten pro Person und Tag (Cache-Treffer zaehlen nicht)
+    ai_web_search: bool = True       # KI darf einmal auf LMU-/Amts-Seiten im Web suchen, wenn die Quellen nicht reichen
     limits: Limits = field(default_factory=Limits)
 
     @property

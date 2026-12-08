@@ -321,11 +321,22 @@ class WebApi:
                 return
             prompt = kim.build_prompt(q, sources, timeline, today)
             text = []
+            web_sources: list[dict] = []
             try:
-                async for ev in ki.stream(prompt):
+                async for ev in ki.stream(prompt, first_web_n=len(sources) + 1, web=self.cfg.ai_web_search):
                     if ev["type"] == "delta":
                         text.append(ev["text"])
                         yield _sse("delta", {"text": ev["text"]})
+                    elif ev["type"] == "searching":
+                        yield _sse("searching", {})
+                    elif ev["type"] == "web_source":
+                        from .ranking import nice_title
+                        row = self.app.wissen.get(ev["url"])      # schon in unserer Wissensbasis? -> eigene Ansicht
+                        src = {"n": ev["n"], "url": ev["url"], "source": "Web-Suche", "scope": "web", "outdated": None,
+                               "title": nice_title(row["title"], row["kind"]) if row else nice_title(ev["title"]),
+                               "external": not (row and row["scope"] == "public")}
+                        web_sources.append(src)
+                        yield _sse("source", src)
                     else:
                         u = ev["usage"]
                         self.store.add_ai_usage(email, kind="answer", model=self.cfg.ai_model, in_tokens=u["in"],
@@ -335,7 +346,7 @@ class WebApi:
                             yield _sse("fail", {"error": "Darauf kann die KI hier nicht antworten."})
                             return
                         full = "".join(text).strip()
-                        if full:
+                        if full and not web_sources:      # Antworten mit Web-Treffern nicht aus dem Cache (Nummern)
                             ki.remember(key, full)
                             # Lernsignal (anonym): welche der gezeigten Quellen hat die KI wirklich zitiert?
                             nums = {int(n) for n in re.findall(r"\[(\d+)\]", full)}

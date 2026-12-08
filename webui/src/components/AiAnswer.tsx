@@ -19,12 +19,13 @@ function Inline({ text, sources, q }: { text: string; sources: AiSource[]; q: st
             <span key={i} className="whitespace-nowrap">
               {[...p.matchAll(/\[(\d+)\]/g)].map((m) => {
                 const s = sources.find((x) => x.n === Number(m[1]));
-                return s ? (
-                  <Link key={m[1]} to={docHref(s.url, q)} title={s.title}
-                    className="relative -top-px mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-md bg-zinc-100 px-1 align-middle text-[11px] font-semibold text-zinc-600 no-underline transition hover:bg-accent-100 hover:text-accent-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-accent-500/20">
-                    {m[1]}
-                  </Link>
-                ) : null;
+                const cls = "relative -top-px mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-md bg-zinc-100 px-1 align-middle text-[11px] font-semibold text-zinc-600 no-underline transition hover:bg-accent-100 hover:text-accent-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-accent-500/20";
+                if (!s) return null;
+                return s.external ? (
+                  <a key={m[1]} href={s.url} target="_blank" rel="noopener noreferrer" title={`${s.title} (Web-Suche)`} className={cls}>{m[1]}</a>
+                ) : (
+                  <Link key={m[1]} to={docHref(s.url, q)} title={s.title} className={cls}>{m[1]}</Link>
+                );
               })}
             </span>
           );
@@ -69,7 +70,7 @@ function Rendered({ text, sources, q }: { text: string; sources: AiSource[]; q: 
 export function AiAnswer({ q, ai, onCited }: { q: string; ai: AiStatus; onCited: (urls: string[]) => void }) {
   const [sources, setSources] = useState<AiSource[]>([]);
   const [text, setText] = useState("");
-  const [state, setState] = useState<"idle" | "loading" | "streaming" | "done" | "error" | "empty">("idle");
+  const [state, setState] = useState<"idle" | "loading" | "searching" | "streaming" | "done" | "error" | "empty">("idle");
   const [err, setErr] = useState("");
   const [open, setOpen] = useState(true);
   const [run, setRun] = useState(0);
@@ -81,6 +82,8 @@ export function AiAnswer({ q, ai, onCited }: { q: string; ai: AiStatus; onCited:
     setSources([]); setText(""); setErr(""); setState("loading"); setOpen(true);
     streamAnswer(q, {
       sources: setSources,
+      source: (src) => setSources((x) => [...x, src]),
+      searching: () => setState("searching"),
       delta: (t) => { setState("streaming"); setText((x) => x + t); },
       done: (d) => setState(d.empty ? "empty" : "done"),
       fail: (m) => { setErr(m); setState("error"); },
@@ -99,15 +102,18 @@ export function AiAnswer({ q, ai, onCited }: { q: string; ai: AiStatus; onCited:
   if (state === "empty") return null;
 
   const long = text.length > 700;
+  const citedNums = new Set([...text.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
   return (
     <section className="mb-7 animate-fade-in">
       <div className="mb-3 flex items-center gap-2">
         <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-accent-500 to-violet-500 text-white shadow-sm"><Sparkles className="h-3.5 w-3.5" /></span>
         <h2 className="text-[15px] font-semibold">KI-Antwort</h2>
-        {(state === "loading" || state === "streaming") && <span className="text-xs text-zinc-400">{state === "loading" ? `liest ${sources.length || ""} Quellen …` : "schreibt …"}</span>}
+        {(state === "loading" || state === "searching" || state === "streaming") && (
+          <span className="text-xs text-zinc-400">{state === "loading" ? `liest ${sources.length || ""} Quellen …` : state === "searching" ? "sucht zusätzlich auf LMU-Seiten …" : "schreibt …"}</span>
+        )}
       </div>
 
-      {state === "loading" && (
+      {(state === "loading" || state === "searching") && (
         <div className="space-y-2.5">
           <div className="skeleton h-4 w-[92%]" /><div className="skeleton h-4 w-[85%]" /><div className="skeleton h-4 w-[60%]" />
         </div>
@@ -135,16 +141,24 @@ export function AiAnswer({ q, ai, onCited }: { q: string; ai: AiStatus; onCited:
 
       {sources.length > 0 && (state === "done" || state === "streaming") && (
         <div className="mt-4 flex gap-2 overflow-x-auto pb-1 [scrollbar-width:none]">
-          {sources.map((s) => (
-            <Link key={s.n} to={docHref(s.url, q)} title={s.title}
-              className="flex w-52 shrink-0 items-start gap-2 rounded-xl border border-zinc-200/80 bg-white p-2.5 text-left transition hover:border-zinc-300 hover:shadow-sm dark:border-zinc-800 dark:bg-zinc-900/60 dark:hover:border-zinc-700">
-              <span className="mt-px flex h-[18px] min-w-[18px] items-center justify-center rounded-md bg-zinc-100 text-[11px] font-semibold text-zinc-500 dark:bg-zinc-800">{s.n}</span>
-              <span className="min-w-0">
-                <span className="line-clamp-2 text-[13px] font-medium leading-snug text-zinc-800 dark:text-zinc-200">{s.title}</span>
-                <span className="mt-1 flex items-center gap-1 text-[11.5px] text-zinc-400"><SourceIcon k={sourceKey(s.source, s.scope)} size="sm" className="h-4 w-4 rounded" />{s.outdated ? "evtl. veraltet" : s.source.replace(" (oeffentlich)", "").replace(" (intern)", "")}</span>
-              </span>
-            </Link>
-          ))}
+          {[...sources].sort((a, b) => Number(!citedNums.has(a.n)) - Number(!citedNums.has(b.n)) || a.n - b.n).map((s) => {
+            const inner = (
+              <>
+                <span className="mt-px flex h-[18px] min-w-[18px] items-center justify-center rounded-md bg-zinc-100 text-[11px] font-semibold text-zinc-500 dark:bg-zinc-800">{s.n}</span>
+                <span className="min-w-0">
+                  <span className="line-clamp-2 text-[13px] font-medium leading-snug text-zinc-800 dark:text-zinc-200">{s.title}</span>
+                  <span className="mt-1 flex items-center gap-1 text-[11.5px] text-zinc-400"><SourceIcon k={sourceKey(s.source, s.scope)} size="sm" className="h-4 w-4 rounded" />{s.outdated ? "evtl. veraltet" : s.source.replace(" (oeffentlich)", "").replace(" (intern)", "")}</span>
+                </span>
+              </>
+            );
+            const cls = cn("flex w-52 shrink-0 items-start gap-2 rounded-xl border bg-white p-2.5 text-left transition hover:border-zinc-300 hover:shadow-sm dark:bg-zinc-900/60 dark:hover:border-zinc-700",
+              citedNums.has(s.n) ? "border-zinc-200/80 dark:border-zinc-800" : "border-dashed border-zinc-200 opacity-70 dark:border-zinc-800");
+            return s.external ? (
+              <a key={s.n} href={s.url} target="_blank" rel="noopener noreferrer" title={s.title} className={cls}>{inner}</a>
+            ) : (
+              <Link key={s.n} to={docHref(s.url, q)} title={s.title} className={cls}>{inner}</Link>
+            );
+          })}
         </div>
       )}
       {state === "done" && (

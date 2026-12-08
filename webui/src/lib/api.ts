@@ -55,7 +55,7 @@ export type WissenHit = {
 };
 
 export type TimelineItem = { date: string; text: string; url: string; title: string; source: string };
-export type AiSource = { n: number; title: string; url: string; source: string; scope: string; outdated: string | null };
+export type AiSource = { n: number; title: string; url: string; source: string; scope: string; outdated: string | null; external?: boolean };
 
 export type Altfrage = {
   subject: string | null;
@@ -127,7 +127,7 @@ export const api = {
 /** KI-Antwort als Datenstrom (Server-Sent Events ueber fetch, damit Fehlercodes lesbar sind). */
 export async function streamAnswer(
   q: string,
-  on: { sources: (s: AiSource[]) => void; delta: (t: string) => void; done: (d: { cached?: boolean; empty?: boolean }) => void; fail: (msg: string, status?: number) => void },
+  on: { sources: (s: AiSource[]) => void; source: (s: AiSource) => void; searching: () => void; delta: (t: string) => void; done: (d: { cached?: boolean; empty?: boolean }) => void; fail: (msg: string, status?: number) => void },
   signal: AbortSignal,
 ) {
   let r: Response;
@@ -160,6 +160,8 @@ export async function streamAnswer(
         if (!ev || data === undefined) continue;
         const d = JSON.parse(data);
         if (ev === "sources") on.sources(d);
+        else if (ev === "source") on.source(d);
+        else if (ev === "searching") on.searching();
         else if (ev === "delta") on.delta(d.text);
         else if (ev === "done") on.done(d);
         else if (ev === "fail") on.fail(d.error);
