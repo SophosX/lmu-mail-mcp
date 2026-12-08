@@ -17,6 +17,7 @@ import logging
 import io
 import json
 import re
+import urllib.parse
 import time
 import zipfile
 from dataclasses import dataclass
@@ -190,27 +191,94 @@ def page_links(region: str, limit: int = 150) -> list[dict]:
     return out
 
 
+def _semester_select(page: str) -> tuple[str | None, str]:
+    """Auswahlfeld mit den Semestern finden - am Inhalt erkannt (SoSe/WiSe), nicht am Feldnamen."""
+    for m in re.finditer(r"<select([^>]*)>(.*?)</select>", page, re.S | re.I):
+        if re.search(r">\s*(SoSe|WiSe)\s*\d", m.group(2)):
+            name = re.search(r'name="([^"]+)"', m.group(1))
+            return (html.unescape(name.group(1)) if name else None), m.group(2)
+    return None, ""
+
+
+def _select_defaults(page: str) -> dict[str, str]:
+    """Gueltige Werte aller Auswahlfelder (ausgewaehlte Option, sonst die erste) - leere Werte verwirft Drupal
+    als 'unzulaessige Auswahl' und zeigt dann die Standardliste."""
+    out = {}
+    for m in re.finditer(r"<select([^>]*)>(.*?)</select>", page, re.S | re.I):
+        nm = re.search(r'name="([^"]+)"', m.group(1))
+        if not nm:
+            continue
+        opts = re.findall(r'<option([^>]*?)value="([^"]*)"([^>]*)>', m.group(2), re.S)
+        sel = next((v for a, v, b in opts if "selected" in a + b), None)
+        out[html.unescape(nm.group(1))] = html.unescape(sel if sel is not None else (opts[0][1] if opts else ""))
+    return out
+
+
 def semester_options(page: str) -> dict[str, str]:
-    sel = re.search(r'<select[^>]*name="semester[^"]*"[^>]*>(.*?)</select>', page, re.S)
-    return {_clean(t): v for v, t in re.findall(r'<option[^>]*?value="([^"]*)"[^>]*>(.*?)</option>', sel.group(1),
-                                                re.S)} if sel else {}
+    _name, body = _semester_select(page)
+    return {_clean(t): html.unescape(v) for v, t in
+            re.findall(r'<option[^>]*?value="([^"]*)"[^>]*>(.*?)</option>', body, re.S | re.I)}
 
 
 def semester_form(page: str, semester: str) -> tuple[str, dict]:
     """Formular-Daten, um eine Liste auf ein bestimmtes Semester umzustellen."""
+    name, _body = _semester_select(page)
     opts = semester_options(page)
     want = semester.strip().lower().replace(" ", "")
     value = next((v for t, v in opts.items() if t.lower().replace(" ", "") == want), None)
-    if value is None:
+    if value is None or not name:
         raise OcError(f"Semester '{semester}' unbekannt. Moeglich z. B.: {', '.join(list(opts)[:8])}")
-    form = next((f for f in mwn._forms(page) if any(n.startswith("semester") for n, _v, _t in f["fields"])), None)
+    form = next((f for f in mwn._forms(page) if any(n == name for n, _v, _t in f["fields"])), None)
     if not form:
         raise OcError("Semesterauswahl nicht gefunden.")
-    data = {n: html.unescape(v) for n, v, t in form["fields"] if t in ("hidden", "text") and n != "semester"}
-    data["semester"] = value
-    data["op"] = "Suche"
+    data = {n: html.unescape(v) for n, v, t in form["fields"] if t in ("hidden", "text") and n != name}
+    data.update({k: v for k, v in _select_defaults(page).items() if k in data})
+    for n in list(data):          # vorbelegter Von-Bis-Zeitraum wuerde die Semesterwahl ueberschreiben
+        if "date" in n:
+            data[n] = ""
+    data[name] = value
+    submit = next(((n, v) for n, v, t in form["fields"] if t == "submit"), None)
+    if submit:
+        data[submit[0]] = html.unescape(submit[1])
+    else:
+        data["op"] = "Suche"
     action = html.unescape(form["action"]) or ""
+    data["_method"] = form.get("method", "post")
     return action, data
+
+
+def submit_range(c, page_path: str, page: str, start: str, end: str):
+    """Liste auf einen Von-Bis-Zeitraum stellen (YYYY-MM-DD) - z. B. alle Kurse der letzten Jahre."""
+    name, _body = _semester_select(page)
+    form = next((f for f in mwn._forms(page) if name and any(n == name for n, _v, _t in f["fields"])), None)
+    if not form:
+        raise OcError("Zeitraumauswahl nicht gefunden.")
+    data = {n: html.unescape(v) for n, v, t in form["fields"] if t in ("hidden", "text")}
+    data.update({k: v for k, v in _select_defaults(page).items() if k in data})
+    data[name] = "-2"                                         # "---Zeitspanne definieren---"
+    for n in list(data):
+        if "start" in n and "date" in n:
+            data[n] = start
+        elif "end" in n and "date" in n:
+            data[n] = end
+        elif n == "sorting":
+            data[n] = "time_desc"
+    submit = next(((n, v) for n, v, t in form["fields"] if t == "submit"), None)
+    if submit:
+        data[submit[0]] = html.unescape(submit[1])
+    action = html.unescape(form["action"]) or page_path
+    return c.post(action if action.startswith("/") else page_path, data)
+
+
+def submit_semester(c, page_path: str, page: str, semester: str):
+    """Liste auf ein Semester umstellen - per GET oder POST, je nachdem wie das OC-Formular abschickt."""
+    action, data = semester_form(page, semester)
+    method = data.pop("_method", "post")
+    target = action if action.startswith("/") else page_path
+    if method == "get":
+        sep = "&" if "?" in target else "?"
+        return c.get(target + sep + urllib.parse.urlencode(data))
+    return c.post(target, data)
 
 
 # --------------------------------------------------------------------------- Dateien
@@ -304,8 +372,7 @@ class OcService:
         def fn(c: OcClient):
             r = c.get("/de/oc_event/course_list")
             if semester:
-                action, data = semester_form(r.text, semester)
-                r = c.post(action if action.startswith("/") else "/de/oc_event/course_list", data)
+                r = submit_semester(c, "/de/oc_event/course_list", r.text, semester)
             courses = parse_my_courses(r.text)
             if query:
                 words = query.lower().split()
@@ -317,8 +384,7 @@ class OcService:
         def fn(c: OcClient):
             r = c.get("/de/oc_event/tree_book")
             if semester:
-                action, data = semester_form(r.text, semester)
-                r = c.post(action if action.startswith("/") else "/de/oc_event/tree_book", data)
+                r = submit_semester(c, "/de/oc_event/tree_book", r.text, semester)
             items = parse_bookable(r.text)
             if query:
                 words = query.lower().split()
@@ -364,19 +430,16 @@ class OcService:
             return name or f"oc-ressource-{resource_id}", ctype, data
         return self._run(ctx, fn)
 
-    def exam_results(self, ctx, student_id: str, query: str | None, max_files: int = 40) -> dict:
+    def exam_results(self, ctx, student_id: str, query: str | None, max_files: int = 70) -> dict:
         def fn(c: OcClient):
             first = c.get("/de/oc_event/course_list")
             courses = parse_my_courses(first.text)
-            try:   # Ergebnisse haengen oft an Pruefungskursen frueherer Semester -> "Alle Semester"
-                opts = semester_options(first.text)
-                label = next((t for t in opts if t.lower().startswith("alle")), None)
-                if label:
-                    action, data = semester_form(first.text, label)
-                    more = parse_my_courses(c.post(action if action.startswith("/") else "/de/oc_event/course_list",
-                                                   data).text)
-                    have = {x["course_id"] for x in courses}
-                    courses += [x for x in more if x["course_id"] not in have]
+            try:   # Ergebnisse haengen an Pruefungskursen frueherer Semester -> Zeitraum der letzten 3 Jahre
+                today = time.strftime("%Y-%m-%d")
+                start = time.strftime("%Y-%m-%d", time.localtime(time.time() - 3 * 365 * 86400))
+                more = parse_my_courses(submit_range(c, "/de/oc_event/course_list", first.text, start, today).text)
+                have = {x["course_id"] for x in courses}
+                courses += [x for x in more if x["course_id"] not in have]
             except OcError:
                 pass
 
@@ -391,7 +454,13 @@ class OcService:
                 res = parse_resources(c.get(f"/de/node/{course['course_id']}/resource").text)
                 for f in res:
                     hay = (course["title"] + " " + course.get("details", "") + " " + f["name"]).lower()
-                    if not re.search(r"aushang|ergebnis|note|result|punkte|bewertung", hay):
+                    fname = f["name"].lower()
+                    # Pruefungskurse: alle Dateien ausser Sitz-/Raumplaenen (Ergebnisse heissen oft nur wie die Klausur)
+                    if re.search(r"sitzplan|raumverteil|raumeinteil|h(ö|oe)rsaal|einteilung|anmerkung|lageplan|"
+                                 r"anfahrt|merkblatt|hinweise zur durchf", fname):
+                        continue
+                    if not re.search(r"aushang|ergebnis|note|result|punkte|bewertung|klausur|pr(ü|ue)fung|osce|"
+                                     r"testat|mc-|block", hay):
                         continue
                     # Suchwoerter nur, wenn sie wirklich etwas aussagen (nicht "Modul", "und", "2")
                     sig = [w for w in words if len(w) >= 4 and w not in ("modul", "noten", "note", "ergebnisse")]
@@ -430,8 +499,22 @@ class OcService:
             r = c.get(path)
             region = main_region(r.text)
             text = html_to_text(region)
+            forms = []
+            for f in mwn._forms(region)[:5]:      # Filter-/Suchformulare (nur Struktur, keine Werte von Personen)
+                if any(t == "password" for _n, _v, t in f["fields"]):
+                    continue
+                selects = {}
+                for m in re.finditer(r"<select([^>]*)>(.*?)</select>", region, re.S | re.I):
+                    nm = re.search(r'name="([^"]+)"', m.group(1))
+                    if nm and any(n == html.unescape(nm.group(1)) for n, _v, _t in f["fields"]):
+                        selects[html.unescape(nm.group(1))] = [
+                            (_clean(t), html.unescape(v)) for v, t in
+                            re.findall(r'<option[^>]*?value="([^"]*)"[^>]*>(.*?)</option>', m.group(2), re.S)][:60]
+                forms.append({"action": html.unescape(f["action"]), "method": f["method"],
+                              "fields": [(n, t) for n, _v, t in f["fields"] if t != "hidden"][:30],
+                              "hidden": [n for n, _v, t in f["fields"] if t == "hidden"][:20], "selects": selects})
             return {"path": path, "status": r.status, "title": mwn._title(r.text), "text": text[:max_chars],
-                    "text_truncated": len(text) > max_chars, "links": page_links(region)}
+                    "text_truncated": len(text) > max_chars, "links": page_links(region), "forms": forms}
         return self._run(ctx, fn)
 
     # ---- Buchen / Stornieren
