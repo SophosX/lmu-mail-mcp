@@ -192,7 +192,8 @@ class WebApi:
             # Moodle-Dateien im Browser: ohne /webservice (das braucht ein Token) -> normale Moodle-Anmeldung
             h["open_url"] = url.replace("/webservice/pluginfile.php", "/pluginfile.php") if sc.startswith("moodle:") \
                 else url
-            h["downloadable"] = h.get("type") == "pdf" or "pluginfile.php" in url or re.search(
+            h["downloadable"] = h.get("type") == "pdf" or "pluginfile.php" in url or "drive.google.com/file/" in url \
+                or "docs.google.com/" in url or re.search(
                 r"\.(pdf|docx?|pptx?|xlsx?|zip)(\?|$)", url, re.I) is not None
         if any(h.get("scope", "").startswith("moodle:") for h in out.get("wissen", [])):
             try:   # "aus deinem Kurs" vs. "geteilt (offener Kurs)"
@@ -324,7 +325,8 @@ class WebApi:
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
                 for u in urls:
                     try:
-                        res = self.app.file_for(ctx, u)
+                        from . import wissen as wis
+                        res = wis.drive_fetch(u) if wis.drive_file_id(u) else self.app.file_for(ctx, u)
                         if isinstance(res, str):     # oeffentlich: bekannte, gecrawlte Adresse direkt laden
                             req = urllib.request.Request(res, headers={"User-Agent": "studi-download/1.0"})
                             with urllib.request.urlopen(req, timeout=30) as r:

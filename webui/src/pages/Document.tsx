@@ -35,7 +35,7 @@ export function DocumentPage({ me, onLogout }: { me: Me; onLogout: () => void })
   const k = doc ? sourceKey(doc.scope, doc.scope) : "web";
   const hits = terms.length && doc?.text ? (doc.text.match(new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "giu")) || []).length : 0;
   const openUrl = doc ? doc.url.replace("/webservice/pluginfile.php", "/pluginfile.php") : "";
-  const downloadable = !!doc && (doc.type === "pdf" || /pluginfile\.php|\.(pdf|docx?|pptx?|xlsx?|zip)(\?|$)/i.test(doc.url));
+  const downloadable = !!doc && (doc.type === "pdf" || /pluginfile\.php|drive\.google\.com\/file|docs\.google\.com|\.(pdf|docx?|pptx?|xlsx?|zip)(\?|$)/i.test(doc.url));
   const date = doc ? meaningfulDate({ type: doc.type, document_date: doc.document_date, last_checked: doc.as_of }) : null;
 
   return (
@@ -76,7 +76,7 @@ export function DocumentPage({ me, onLogout }: { me: Me; onLogout: () => void })
               )}
               <a href={openUrl} target="_blank" rel="noopener noreferrer"
                 className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900">
-                {k === "moodle" ? "In Moodle öffnen" : k === "oc" ? "Im OC öffnen" : "Original öffnen"} <ArrowUpRight className="h-4 w-4" />
+                {k === "moodle" ? "In Moodle öffnen" : k === "oc" ? "Im OC öffnen" : /google\.com/.test(doc.url) ? "In Google Drive öffnen" : "Original öffnen"} <ArrowUpRight className="h-4 w-4" />
               </a>
               {hits > 0 && (
                 <Button variant="secondary" size="sm" className="h-9" onClick={jump}>

@@ -170,5 +170,12 @@
       "https://www.studierendenwerk-muenchen-oberbayern.de/semesterticket"
     ],
     "max_pages": 500
+  },
+  {
+    "id": "studi-drive",
+    "name": "Studi-Drive (Zusammenfassungen & Material von Studierenden)",
+    "type": "gdrive",
+    "folder_id": "1PPMn2tQ4v8XXDzCM1I4EnzulogJl8-IX",
+    "max_files": 3000
   }
 ]

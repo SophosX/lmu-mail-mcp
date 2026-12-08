@@ -34,6 +34,7 @@ export const COLLECTIONS: Record<string, string> = {
   pjportal: "PJ-Portal",
   studierendenwerk: "Studierendenwerk",
   "oc-intern": "OC – Infoseiten",
+  "studi-drive": "Studi-Drive (Zusammenfassungen)",
 };
 
 export function SourceIcon({ k, className, size = "md" }: { k: SourceKey; className?: string; size?: "sm" | "md" | "lg" }) {

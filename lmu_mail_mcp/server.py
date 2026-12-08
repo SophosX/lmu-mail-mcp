@@ -743,7 +743,7 @@ class App:
             raise PermissionError("Kein Zugriff auf diese Quelle.")
         limit = self.cfg.download_max_mb * 1024 * 1024
         if scope == "public":
-            return url
+            return wis.drive_download_url(url) or url      # Studi-Drive: direkter Download bei Google
         if scope.startswith("moodle:"):
             if "pluginfile.php" not in url:
                 raise LookupError("Das ist eine Moodle-Seite, keine Datei - bitte in Moodle oeffnen.")

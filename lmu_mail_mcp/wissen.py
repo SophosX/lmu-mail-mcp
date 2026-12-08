@@ -562,6 +562,161 @@ def load_sources() -> list[dict]:
     return json.loads(SOURCES_PATH.read_text())
 
 
+# --------------------------------------------------------------------------- Google Drive (Studi-Drive)
+GOOGLE_KEY_FILE = Path("/etc/lmu-mail-mcp/google.json")
+DRIVE_API = "https://www.googleapis.com/drive/v3/files"
+_EXPORT = {"application/vnd.google-apps.document": "text/plain",
+           "application/vnd.google-apps.presentation": "text/plain",
+           "application/vnd.google-apps.spreadsheet":
+               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+
+
+def google_key() -> str | None:
+    try:
+        return json.loads(GOOGLE_KEY_FILE.read_text()).get("api_key") or None
+    except (OSError, ValueError):
+        return None
+
+
+def drive_file_id(url: str) -> str | None:
+    m = re.search(r"drive\.google\.com/file/d/([A-Za-z0-9_-]+)|docs\.google\.com/\w+/d/([A-Za-z0-9_-]+)", url or "")
+    return (m.group(1) or m.group(2)) if m else None
+
+
+def extract_xlsx(data: bytes, max_chars: int = 200000) -> str:
+    """Excel als Text: je Blatt eine Ueberschrift, Zeilen als 'Zelle | Zelle | ...'."""
+    import io
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    out, n = [], 0
+    for ws in wb.worksheets:
+        out.append(f"## {ws.title}")
+        for row in ws.iter_rows(values_only=True):
+            cells = ["" if v is None else str(v).strip() for v in row]
+            while cells and not cells[-1]:
+                cells.pop()
+            if any(cells):
+                line = " | ".join(cells)
+                out.append(line)
+                n += len(line)
+                if n > max_chars:
+                    break
+    return "\n".join(out)
+
+
+def drive_download_url(url: str) -> str | None:
+    """Download-Link fuer den Browser der Person (Datei bleibt bei Google)."""
+    fid = drive_file_id(url)
+    if not fid:
+        return None
+    if "docs.google.com/spreadsheets" in url:
+        return f"https://docs.google.com/spreadsheets/d/{fid}/export?format=xlsx"
+    if "docs.google.com/document" in url:
+        return f"https://docs.google.com/document/d/{fid}/export?format=pdf"
+    if "docs.google.com/presentation" in url:
+        return f"https://docs.google.com/presentation/d/{fid}/export/pdf"
+    return f"https://drive.google.com/uc?export=download&id={fid}"
+
+
+def drive_fetch(url: str, limit: int = 60 * 1024 * 1024) -> tuple[str, str, bytes]:
+    """Datei ueber die Drive API laden (fuer ZIP-Downloads auf Wunsch der Person) -> (Name, Typ, Bytes)."""
+    fid, key = drive_file_id(url), google_key()
+    if not fid or not key:
+        raise LookupError("Drive-Datei nicht verfuegbar.")
+
+    def get(u: str, binary: bool):
+        req = urllib.request.Request(f"{u}{'&' if '?' in u else '?'}key={key}", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read(limit + 1)
+        return data if binary else json.loads(data)
+    meta = get(f"{DRIVE_API}/{fid}?fields=name,mimeType&supportsAllDrives=true", False)
+    mt = meta.get("mimeType", "")
+    if mt in _EXPORT:
+        out = {"text/plain": "application/pdf"}.get(_EXPORT[mt], _EXPORT[mt])
+        ext = ".xlsx" if mt.endswith("spreadsheet") else ".pdf"
+        return meta["name"] + ext, out, get(f"{DRIVE_API}/{fid}/export?mimeType={urllib.parse.quote(out)}", True)
+    return meta["name"], mt, get(f"{DRIVE_API}/{fid}?alt=media&supportsAllDrives=true", True)
+
+
+def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
+    """Oeffentlichen Drive-Ordner rekursiv ueber die Drive API v3 lesen (API-Schluessel; die HTML-Downloadpfade sind
+    laut robots.txt fuer automatischen Abruf gesperrt). Unveraenderte Dateien (modifiedTime) werden nicht neu geladen.
+    Dateien bleiben bei Google - gespeichert wird nur der Text fuer die Suche, Downloads laufen ueber den Drive-Link."""
+    from .oc import extract_document
+    key = google_key()
+    sid = src["id"]
+    if not key:
+        log_fn(f"{sid}: kein Google-API-Schluessel (sudo google-key-setzen) - uebersprungen")
+        return {"source": sid, "pages": 0, "changed": 0, "errors": 0}
+    started = time.time()
+    db.run(sid, started=started, note="laeuft")
+
+    def api(url: str, binary: bool = False, limit: int = 2 * 1024 * 1024):
+        sep = "&" if "?" in url else "?"
+        req = urllib.request.Request(f"{url}{sep}key={key}", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read(limit + 1)
+        time.sleep(0.25)
+        return data if binary else json.loads(data)
+
+    files, folders = [], [(src["folder_id"], [])]
+    while folders and len(files) < src.get("max_files", 3000):
+        fid, trail = folders.pop()
+        page = ""
+        while True:
+            q = urllib.parse.quote(f"'{fid}' in parents and trashed=false")
+            res = api(f"{DRIVE_API}?q={q}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true"
+                      f"&fields=nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)"
+                      + (f"&pageToken={page}" if page else ""))
+            for f in res.get("files", []):
+                if f["mimeType"] == "application/vnd.google-apps.folder":
+                    folders.append((f["id"], trail + [f["name"]]))
+                else:
+                    files.append((f, trail))
+            page = res.get("nextPageToken") or ""
+            if not page:
+                break
+    changed = errors = 0
+    for f, trail in files:
+        url = f.get("webViewLink") or f"https://drive.google.com/file/d/{f['id']}/view"
+        title = " › ".join(trail + [f["name"]])
+        mod = f.get("modifiedTime") or ""
+        old = db.get(url)
+        if old and old["etag"] == mod and old["text"]:
+            db.touch(url)
+            continue
+        text, kind = "", "pdf"
+        try:
+            mt = f["mimeType"]
+            size = int(f.get("size") or 0)
+            if mt in _EXPORT:
+                data = api(f"{DRIVE_API}/{f['id']}/export?mimeType={urllib.parse.quote(_EXPORT[mt])}", True,
+                           MAX_DOC_BYTES)
+                text = extract_xlsx(data) if mt.endswith("spreadsheet") else data.decode("utf-8", "replace")
+            elif size <= MAX_DOC_BYTES and re.search(r"pdf|word|officedocument|opendocument|text/|presentation|sheet",
+                                                       mt):
+                data = api(f"{DRIVE_API}/{f['id']}?alt=media&supportsAllDrives=true", True, MAX_DOC_BYTES)
+                if "sheet" in mt or f["name"].lower().endswith((".xlsx", ".xlsm")):
+                    text = extract_xlsx(data)
+                else:
+                    text, _info = extract_document(f["name"], mt, data)
+        except Exception as ex:  # noqa: BLE001
+            errors += 1
+            log_fn(f"  Fehler bei {title[:80]}: {type(ex).__name__}")
+        # auch ohne Text auffindbar (Name + Ordnerpfad), z. B. Bilder/Videos
+        body = (text or "").strip() or f"Datei im Studi-Drive: {title}"
+        changed += db.upsert(url=url, scope="public", source=sid, title=title, text=body, kind=kind, etag=mod,
+                             lastmod=mod[:10])
+        with db._lock:
+            db.db.execute("UPDATE docs SET modified=? WHERE url=?", (mod[:10] or None, url))
+    removed = db.prune(sid, started - 60) if files else 0
+    db.run(sid, finished=time.time(), pages=len(files), changed=changed, errors=errors,
+           note=f"ok, {removed} entfernt")
+    log_fn(f"{sid}: {len(files)} Dateien, {changed} neu/geaendert, {errors} Fehler, {removed} entfernt "
+           f"({time.time() - started:.0f}s)")
+    return {"source": sid, "pages": len(files), "changed": changed, "errors": errors}
+
+
 def crawl_public(only: str | None = None) -> None:
     db = WissenDB()
     fetcher = PublicFetcher()
@@ -569,6 +724,9 @@ def crawl_public(only: str | None = None) -> None:
         if only and src["id"] != only:
             continue
         try:
+            if src.get("type") == "gdrive":
+                crawl_drive(db, src)
+                continue
             crawl_source(db, src, fetcher)
         except Exception as ex:  # noqa: BLE001
             log.exception("Crawl %s fehlgeschlagen", src["id"])
@@ -780,6 +938,8 @@ def live_refresh_public(db: WissenDB, url: str, timeout: float = 8.0) -> dict:
     row = db.get(url)
     if not row or row["scope"] != "public":
         return {"status": "unreachable", "row": row}
+    if drive_file_id(url):      # Studi-Drive: Stand des naechtlichen API-Abgleichs (kein HTML-Abruf)
+        return {"status": "unchanged", "row": row}
     hdr = {"User-Agent": UA, "Accept-Language": "de,en;q=0.5"}
     if row["etag"]:
         hdr["If-None-Match"] = row["etag"]

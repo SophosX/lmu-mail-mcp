@@ -103,7 +103,8 @@ def assess(row: dict, text: str, today: dt.date | None = None, intent: bool = Fa
     past = [d for d in ev if d < today]
     factor, notes = 1.0, []
 
-    if not legal and not upcoming:
+    material = row.get("source") == "studi-drive"    # Zusammenfassungen/Lernmaterial altern nicht mit dem Semester
+    if not legal and not upcoming and not material:
         # A) Titel/Dateiname: nur vergangene Semester oder Jahre
         sems = semesters_in(title)
         years = [int(y) for y in _YEAR.findall(re.sub(r"\d{1,2}\.\d{1,2}\.20\d{2}", " ", title))]
