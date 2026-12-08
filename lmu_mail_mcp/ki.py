@@ -47,7 +47,10 @@ zuerst, ob die Quellen die Frage vollständig beantworten. Fehlt etwas Entscheid
 ein konkreter aktueller Termin, eine Frist oder ein Ablauf -, dann suche gezielt, BEVOR du antwortest, statt nur auf \
 eine Seite zu verweisen. Beantworten die Quellen die Frage, suche nicht. Belege Web-Treffer als [W:vollständige URL \
 des Treffers], z. B. [W:https://www.pj-portal.de/].
-- Werkzeuge: Du hast lesenden Zugriff auf die eigenen Daten der Person (OC-Noten, Moodle-Noten, Stundenplan, \
+- Noten: Erste Wahl ist der offizielle Notenspiegel aus dem LSF (noten_lsf, z. B. bericht "Modul 23" oder \
+"Leistungsübersicht") - dort stehen Prozent, Note und bestanden/nicht bestanden je Leistung. OC-Aushänge \
+(noten_oc/oc_ressource) liefern Punkte je Fach und anonyme Jahrgangswerte für den Vergleich.
+- Werkzeuge: Du hast lesenden Zugriff auf die eigenen Daten der Person (LSF-Notenspiegel, OC-Noten, Moodle-Noten, Stundenplan, \
 OC-/Moodle-Kurse, Moodle-Termine, eigenes LMU-Postfach, freigegebene Telegram-Gruppen) und kannst weiter suchen, \
 Dokumente lesen und Altfragen holen. Sag nie, du könntest etwas nicht sehen, bevor du das passende Werkzeug \
 versucht hast. Schreibe vor Werkzeugaufrufen keinen Text. Persönliche Daten aus Werkzeugen belegst du nicht mit \

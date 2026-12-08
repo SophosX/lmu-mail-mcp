@@ -19,8 +19,9 @@ const STEP_ICON: Record<string, typeof Search> = {
   oc_kurse: Stethoscope, moodle_kurse: GraduationCap, moodle_termine: CalendarDays, mail_suche: Mail, mail_lesen: Mail,
   telegram_suche: MessageCircle, wissen_suche: Search, dokument_lesen: BookOpen, altfragen: ScrollText,
   oc_seite: Stethoscope, oc_kurs: Stethoscope, oc_ressource: Stethoscope, moodle_kursinhalt: GraduationCap,
+  noten_lsf: GraduationCap, lsf_seite: GraduationCap,
 };
-export const PERSONAL_TOOLS = new Set(["noten_oc", "noten_moodle", "stundenplan", "oc_kurse", "moodle_kurse", "moodle_termine", "mail_suche", "mail_lesen", "telegram_suche", "oc_seite", "oc_kurs", "oc_ressource", "moodle_kursinhalt"]);
+export const PERSONAL_TOOLS = new Set(["noten_oc", "noten_moodle", "stundenplan", "oc_kurse", "moodle_kurse", "moodle_termine", "mail_suche", "mail_lesen", "telegram_suche", "oc_seite", "oc_kurs", "oc_ressource", "moodle_kursinhalt", "noten_lsf", "lsf_seite"]);
 
 function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
   const [open, setOpen] = useState(false);

@@ -39,6 +39,12 @@ TOOLS = [
           {"fach": {**S, "description": "z. B. 'Pharmakologie', leer = alle"}, "matrikelnummer": S}),
     _tool("noten_moodle", "Eigene Bewertungen in Med.Moodle (Notenspiegel). Ohne kurs_id: Übersicht aller Kurse.",
           {"kurs_id": I}),
+    _tool("noten_lsf", "OFFIZIELLER Notenspiegel aus dem LSF (Prüfungsamt/Dekanat): Leistungen je Studiengang mit "
+          "Prozent, Note, bestanden/nicht bestanden - erste Wahl für Noten. bericht: 'Leistungsübersicht' (Standard), "
+          "'Modul 23', 'Bescheinigung'; studiengang: 'Medizin' (Standard) oder z. B. 'Philosophie'.",
+          {"studiengang": S, "bericht": S}),
+    _tool("lsf_seite", "Liest eine LSF-Seite (nur lesen; Pfade aus vorherigen Ergebnissen), z. B. Stundenplan oder "
+          "'Info über angemeldete Prüfungen'.", {"pfad": S}, ["pfad"]),
     _tool("stundenplan", "Eigener OC-Stundenplan (Vorlesungen, Seminare, Prüfungen) im Zeitraum; optional mit "
           "Suchwörtern. Standard: heute bis +14 Tage, max. 120 Tage.",
           {"von": DATE, "bis": DATE, "suche": S}),
@@ -95,6 +101,7 @@ def _date(v, default: dt.date) -> dt.date:
 
 
 LABELS = {"noten_oc": "liest deine OC-Ergebnisse", "noten_moodle": "liest deine Moodle-Noten",
+          "noten_lsf": "liest deinen offiziellen Notenspiegel (LSF)", "lsf_seite": "schaut im LSF nach",
           "stundenplan": "schaut in deinen Stundenplan", "oc_kurse": "liest deine OC-Kurse",
           "moodle_kurse": "liest deine Moodle-Kurse", "moodle_termine": "prüft deine Moodle-Termine",
           "mail_suche": "durchsucht dein Postfach", "mail_lesen": "liest eine Mail",
@@ -300,3 +307,17 @@ class ToolRunner:
             return {"fehler": "kurs_id fehlt"}
         return await self._thread(lambda: self.app.moodle.contents(self.ctx, cid, _str(inp.get("abschnitt"), 80),
                                                                    False))
+
+
+    # ---- LSF (offizieller Notenspiegel)
+    async def t_noten_lsf(self, inp):
+        self.personal = True
+        rep = _str(inp.get("bericht"), 40)
+        if rep:
+            rep = rep.lower().replace("ü", "ue").replace("leistungsuebersicht", "leistungs")
+        return await self._thread(lambda: self.app.lsf.grades(self.ctx, _str(inp.get("studiengang"), 60), rep, 20000))
+
+    async def t_lsf_seite(self, inp):
+        self.personal = True
+        return await self._thread(lambda: self.app.lsf.page(self.ctx, _str(inp.get("pfad"), 400) or
+                                                            "/qisserver/rds?state=user&type=0", 12000))

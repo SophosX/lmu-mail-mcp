@@ -36,6 +36,7 @@ from . import wissen as wis
 from .hybrid import hybrid_search, vector_search
 from . import ranking
 from . import oc as ocm
+from . import lsf as lsfm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
                      load_config)
@@ -58,6 +59,10 @@ SECURITY RULES (important):
 * Deleting only moves messages to Trash; permanent deletion is not possible via this server.
 * Attachments: read them with get_attachment; only if the user wants the file itself use download_attachment
   (short-lived download link).
+
+LSF (official grade overview): lsf_grades returns the examination office's Notenspiegel (achievements with percent,
+grade, passed/failed) per degree program, e.g. report 'Modul 23' or 'Leistungsuebersicht'; lsf_read_page reads other
+LSF pages. Read-only via the user's LRZ VPN.
 
 TIMETABLE (medical students): list_calendar_events / search_calendar_events read the personal timetable from the
 LMU medical faculty's campus portal (OC). It is set up automatically on first use (can take ~15 s); times are
@@ -126,6 +131,7 @@ class App:
         self.access = MwnAccess(self.store, profile_id=cfg.eduvpn_profile, max_parallel=cfg.calendar_max_parallel)
         self.calendar = kal.CalendarService(self.store, self.access, cache_minutes=cfg.calendar_cache_minutes)
         self.oc = ocm.OcService(self.store, self.access)
+        self.lsf = lsfm.LsfService(self.store, self.access)
         self.moodle = mdl.MoodleService(self.store, cfg.moodle_url)
         self.downloads = DownloadCache(ttl=cfg.download_link_minutes * 60, max_hits=5)
         self.tg = tgm.TelegramService(self.store, cfg.public_url)
@@ -1325,6 +1331,30 @@ class App:
             self._oc_enabled()
             return await self._mwn_call("oc_read_page", SCOPE_READ, {"path": path[:80]},
                                         lambda ctx: self.oc.page(ctx, path, max_chars), ocm.UNTRUSTED_NOTICE)
+
+        # -------------------------------------------------- LSF (nur lesend, ueber eduVPN)
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def lsf_read_page(
+            path: Annotated[str, Field(description="LSF path, e.g. '/qisserver/rds?state=user&type=0' (start/login) "
+                                                   "or a link path from a previous result")] = "/qisserver/rds?state=user&type=0",
+            max_chars: Annotated[int, Field(ge=500, le=100000)] = 20000,
+        ) -> Any:
+            """Read a page of the LMU LSF (lsf.verwaltung.uni-muenchen.de: Pruefungsverwaltung/Notenspiegel, course
+            catalogue) as the user, via the user's LRZ VPN. Read-only: no registrations or changes. Returns text and
+            links to navigate further."""
+            return await self._mwn_call("lsf_read_page", SCOPE_READ, {"path": path[:80]},
+                                        lambda ctx: self.lsf.page(ctx, path, max_chars), lsfm.UNTRUSTED_NOTICE)
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def lsf_grades(
+            program: Annotated[str | None, Field(description="Degree program, e.g. 'Medizin' (default), 'Philosophie'")] = None,
+            report: Annotated[str | None, Field(description="Report: 'Leistungsuebersicht' (default: current course of "
+                                                            "study with achievements), 'Bescheinigung', 'Modul 23'")] = None,
+        ) -> Any:
+            """The user's official grade overview (Notenspiegel) from the LMU LSF: achievements/grades per degree
+            program as recorded by the examination office. Read-only, via the user's LRZ VPN."""
+            return await self._mwn_call("lsf_grades", SCOPE_READ, {"program": program, "report": report},
+                                        lambda ctx: self.lsf.grades(ctx, program, report), lsfm.UNTRUSTED_NOTICE)
 
         # -------------------------------------------------- Med.Moodle (nur lesend)
         @mcp.tool(annotations=RO, structured_output=False)
