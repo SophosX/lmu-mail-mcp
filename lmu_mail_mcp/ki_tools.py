@@ -58,6 +58,15 @@ TOOLS = [
           "optional nur Zeilen mit Suchwörtern.", {"url": S, "suche": S}, ["url"]),
     _tool("altfragen", "Alte Klausurfragen (Altfragen) zum Thema, falls für die Person freigeschaltet.",
           {"thema": S, "fach": S}, ["thema"]),
+    _tool("oc_seite", "Liest eine beliebige OC-Seite (nur lesen) mit Links zum Weiterklicken. Startpunkte: "
+          "/de/oc_event/course_list (Meine Kurse), /de/user_activity_tree/all (Meine Akte), /de/node/183669 "
+          "(Informationen), /de/node/396765 (Prüfungsankündigungen).", {"pfad": S}, ["pfad"]),
+    _tool("oc_kurs", "Details eines OC-Kurses inkl. Ressourcen (Dateien, z. B. Aushänge/Ergebnisse) mit "
+          "resource_id.", {"kurs_id": I}, ["kurs_id"]),
+    _tool("oc_ressource", "Liest eine OC-Datei (resource_id aus oc_kurs). Ergebnislisten werden auf die Zeile der "
+          "Person gefiltert (Matrikelnummer).", {"resource_id": I, "suche": S}, ["resource_id"]),
+    _tool("moodle_kursinhalt", "Inhalt eines eigenen Moodle-Kurses (Abschnitte, Dateien, Links; kurs_id aus "
+          "moodle_kurse).", {"kurs_id": I, "abschnitt": S}, ["kurs_id"]),
 ]
 
 
@@ -90,7 +99,9 @@ LABELS = {"noten_oc": "liest deine OC-Ergebnisse", "noten_moodle": "liest deine 
           "moodle_kurse": "liest deine Moodle-Kurse", "moodle_termine": "prüft deine Moodle-Termine",
           "mail_suche": "durchsucht dein Postfach", "mail_lesen": "liest eine Mail",
           "telegram_suche": "durchsucht deine Telegram-Gruppen", "wissen_suche": "sucht weiter",
-          "dokument_lesen": "liest ein Dokument", "altfragen": "sucht Altfragen"}
+          "dokument_lesen": "liest ein Dokument", "altfragen": "sucht Altfragen",
+          "oc_seite": "schaut im OC nach", "oc_kurs": "öffnet einen OC-Kurs", "oc_ressource": "liest eine OC-Datei",
+          "moodle_kursinhalt": "öffnet einen Moodle-Kurs"}
 
 
 def _summary(name: str, res: Any) -> str:
@@ -257,3 +268,35 @@ class ToolRunner:
         hits = await self._thread(lambda: app._altfragen_hybrid(_str(inp.get("thema"), 200) or "", scopes,
                                                                 _str(inp.get("fach"), 60), 8))
         return {"fragen": [app._altfrage(h, short=True) for h in hits]}
+
+
+    # ---- Erkunden (wie der Bot ueber die Bruecke)
+    async def t_oc_seite(self, inp):
+        self.personal = True
+        path = _str(inp.get("pfad"), 300) or "/de/oc_event/course_list"
+        return await self._thread(lambda: self.app.oc.page(self.ctx, path, 12000))
+
+    async def t_oc_kurs(self, inp):
+        self.personal = True
+        cid = _int(inp.get("kurs_id"), 1, 10**8)
+        if not cid:
+            return {"fehler": "kurs_id fehlt"}
+        info = await self._thread(lambda: self.app.oc.course(self.ctx, cid))
+        info["text"] = (info.get("text") or "")[:3000]
+        return info
+
+    async def t_oc_ressource(self, inp):
+        self.personal = True
+        rid = _int(inp.get("resource_id"), 1, 10**9)
+        if not rid:
+            return {"fehler": "resource_id fehlt"}
+        sid = self.app.store.get_student_id(self.g.email)
+        return await self._thread(lambda: self.app.oc.resource(self.ctx, rid, sid, _str(inp.get("suche"), 80), 8000))
+
+    async def t_moodle_kursinhalt(self, inp):
+        self.personal = True
+        cid = _int(inp.get("kurs_id"), 1, 10**7)
+        if not cid:
+            return {"fehler": "kurs_id fehlt"}
+        return await self._thread(lambda: self.app.moodle.contents(self.ctx, cid, _str(inp.get("abschnitt"), 80),
+                                                                   False))

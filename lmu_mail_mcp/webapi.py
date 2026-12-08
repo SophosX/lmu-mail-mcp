@@ -417,9 +417,11 @@ class WebApi:
     async def answer(self, request: Request) -> Response:
         g, ctx = self._session(request)
         history: list[dict] = []
+        deep = request.query_params.get("deep") == "1"
         if request.method == "POST":      # Nachfrage: bisheriges Gespraech mitgeben
             body = await request.json()
             q = str(body.get("q") or "").strip()[:300]
+            deep = deep or bool(body.get("deep"))
             for t in (body.get("history") or [])[-3:]:
                 if isinstance(t, dict) and t.get("q") and t.get("a"):
                     history.append({"q": str(t["q"])[:300], "a": str(t["a"])[:1500]})
@@ -443,7 +445,7 @@ class WebApi:
         if use_personal:   # eigene Mails/Telegram zuerst - die Frage dreht sich darum
             sources = await self.app.personal_sources(g, ctx, search_q) + sources
         from . import ki as kim
-        key = ki.cache_key(q + "|" + json.dumps(history, ensure_ascii=False), sources, today)
+        key = ki.cache_key(q + "|" + json.dumps(history, ensure_ascii=False) + ("|deep" if deep else ""), sources, today)
         email, gid = g.email, g.id
 
         async def events():
@@ -493,7 +495,11 @@ class WebApi:
                           and not personal_q and not PERSONAL_DATA.search(q))
                 from .ki_tools import ToolRunner
                 runner = ToolRunner(self.app, g, ctx)
-                async for ev in ki.stream(prompt, first_web_n=len(sources) + 1, web=web_ok, runner=runner):
+                # Denktiefe: persoenliche/komplexe Fragen gruendlicher, einfache schnell; "Gruendlicher suchen" = hoch
+                effort = "high" if deep else ("medium" if (personal_q or PERSONAL_DATA.search(q) or len(q) > 70)
+                                              else self.cfg.ai_effort)
+                async for ev in ki.stream(prompt, first_web_n=len(sources) + 1, web=web_ok, runner=runner,
+                                          effort=effort, deep=deep):
                     if ev["type"] == "delta":
                         vis = visible(ev["text"])
                         if vis:

@@ -15,8 +15,9 @@ const STEP_ICON: Record<string, typeof Search> = {
   quellen: BookOpen, web: Globe, noten_oc: Stethoscope, noten_moodle: GraduationCap, stundenplan: CalendarDays,
   oc_kurse: Stethoscope, moodle_kurse: GraduationCap, moodle_termine: CalendarDays, mail_suche: Mail, mail_lesen: Mail,
   telegram_suche: MessageCircle, wissen_suche: Search, dokument_lesen: BookOpen, altfragen: ScrollText,
+  oc_seite: Stethoscope, oc_kurs: Stethoscope, oc_ressource: Stethoscope, moodle_kursinhalt: GraduationCap,
 };
-export const PERSONAL_TOOLS = new Set(["noten_oc", "noten_moodle", "stundenplan", "oc_kurse", "moodle_kurse", "moodle_termine", "mail_suche", "mail_lesen", "telegram_suche"]);
+export const PERSONAL_TOOLS = new Set(["noten_oc", "noten_moodle", "stundenplan", "oc_kurse", "moodle_kurse", "moodle_termine", "mail_suche", "mail_lesen", "telegram_suche", "oc_seite", "oc_kurs", "oc_ressource", "moodle_kursinhalt"]);
 
 function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
   const [open, setOpen] = useState(false);
@@ -183,6 +184,7 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
   const [toolLabel, setToolLabel] = useState("");
   const [steps, setSteps] = useState<Step[]>([]);
   const [allSources, setAllSources] = useState(false);
+  const [deep, setDeep] = useState(false);
   const [err, setErr] = useState("");
   const [open, setOpen] = useState(true);
   const [run, setRun] = useState(0);
@@ -192,7 +194,7 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
   useEffect(() => {
     if (!ai.available || !ai.enabled) return;
     const c = answerCache.get(q);
-    if (c && Date.now() - c.t < 15 * 60 * 1000 && run === 0) {   // Zurueck-Navigation: nicht neu fragen
+    if (c && Date.now() - c.t < 15 * 60 * 1000 && run === 0 && !deep) {   // Zurueck-Navigation: nicht neu fragen
       setSources(c.sources); setText(c.text); setErr(""); setState("done"); setOpen(true); onActions(c.actions); setSteps(c.steps);
       onPersonal?.(c.steps.some((st) => PERSONAL_TOOLS.has(st.key)) || c.sources.some((x) => x.scope === "mail"));
       return;
@@ -221,9 +223,10 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
       delta: (t) => { setState("streaming"); setSteps((s2) => s2.map((x) => ({ ...x, done: true }))); setText((x) => x + t); },
       done: (d) => { setSteps((s2) => s2.map((x) => ({ ...x, done: true }))); setState(d.empty ? "empty" : "done"); },
       fail: (m) => { setErr(m); setState("error"); },
-    }, ac.signal);
+    }, ac.signal, undefined, deep);
     return () => ac.abort();
-  }, [q, ai.available, ai.enabled, run]);
+  }, [q, ai.available, ai.enabled, run, deep]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setDeep(false), [q]);
 
   useEffect(() => {   // zitierte Quellen in Zitier-Reihenfolge -> Trefferliste sortiert sie nach oben
     if (state !== "done") return;
@@ -307,7 +310,16 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
       )}
       {state === "done" && footer}
       {state === "done" && (
-        <p className="mt-3 text-[11.5px] text-zinc-400">KI-generiert (Claude) aus den Quellen · kann Fehler enthalten – wichtige Fristen bitte in der Quelle prüfen.</p>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11.5px] text-zinc-400">KI-generiert (Claude) · kann Fehler enthalten – wichtige Fristen bitte in der Quelle prüfen.</p>
+          {!deep && (
+            <button onClick={() => setDeep(true)} title="Mehr Schritte, alle Quellen, OC/Moodle/Postfach durchgehen – dauert länger"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-gradient-to-r from-accent-600 to-violet-600 px-3 py-1 text-xs font-semibold text-white shadow-sm transition hover:opacity-90">
+              <Sparkles className="h-3 w-3" /> Gründlicher suchen
+            </button>
+          )}
+          {deep && <span className="text-[11.5px] font-medium text-accent-600 dark:text-accent-300">Gründliche Suche</span>}
+        </div>
       )}
       {state === "done" && text && <FollowUps q={q} first={text} firstSources={sources} />}
     </section>

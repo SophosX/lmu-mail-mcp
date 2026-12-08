@@ -152,14 +152,15 @@ export async function streamAnswer(
   on: { sources: (s: AiSource[]) => void; source: (s: AiSource) => void; searching: () => void; actions: (a: AiActions) => void; tool?: (label: string, name: string) => void; toolDone?: (name: string, summary: string) => void; delta: (t: string) => void; done: (d: { cached?: boolean; empty?: boolean }) => void; fail: (msg: string, status?: number) => void },
   signal: AbortSignal,
   history?: { q: string; a: string }[],
+  deep = false,
 ) {
   let r: Response | null = null;
   for (let attempt = 0; attempt <= 3; attempt++) {
     try {
       r = history?.length
         ? await fetch("/api/web/answer", { method: "POST", credentials: "same-origin", signal,
-          headers: { "X-Studi": "1", "Content-Type": "application/json" }, body: JSON.stringify({ q, history }) })
-        : await fetch(`/api/web/answer?${new URLSearchParams({ q })}`, { credentials: "same-origin", headers: { "X-Studi": "1" }, signal });
+          headers: { "X-Studi": "1", "Content-Type": "application/json" }, body: JSON.stringify({ q, history, deep }) })
+        : await fetch(`/api/web/answer?${new URLSearchParams(deep ? { q, deep: "1" } : { q })}`, { credentials: "same-origin", headers: { "X-Studi": "1" }, signal });
       if (![502, 503, 504].includes(r.status) || r.headers.get("content-type")?.includes("json")) break;
     } catch (e) {
       if ((e as Error).name === "AbortError") return;

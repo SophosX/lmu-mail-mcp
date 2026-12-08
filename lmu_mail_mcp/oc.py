@@ -191,9 +191,9 @@ def page_links(region: str, limit: int = 150) -> list[dict]:
 
 
 def semester_options(page: str) -> dict[str, str]:
-    sel = re.search(r'<select[^>]*name="semester"[^>]*>(.*?)</select>', page, re.S)
-    return {_clean(t): v for v, t in re.findall(r'<option value="([^"]*)"[^>]*>(.*?)</option>', sel.group(1))} \
-        if sel else {}
+    sel = re.search(r'<select[^>]*name="semester[^"]*"[^>]*>(.*?)</select>', page, re.S)
+    return {_clean(t): v for v, t in re.findall(r'<option[^>]*?value="([^"]*)"[^>]*>(.*?)</option>', sel.group(1),
+                                                re.S)} if sel else {}
 
 
 def semester_form(page: str, semester: str) -> tuple[str, dict]:
@@ -203,7 +203,7 @@ def semester_form(page: str, semester: str) -> tuple[str, dict]:
     value = next((v for t, v in opts.items() if t.lower().replace(" ", "") == want), None)
     if value is None:
         raise OcError(f"Semester '{semester}' unbekannt. Moeglich z. B.: {', '.join(list(opts)[:8])}")
-    form = next((f for f in mwn._forms(page) if any(n == "semester" for n, _v, _t in f["fields"])), None)
+    form = next((f for f in mwn._forms(page) if any(n.startswith("semester") for n, _v, _t in f["fields"])), None)
     if not form:
         raise OcError("Semesterauswahl nicht gefunden.")
     data = {n: html.unescape(v) for n, v, t in form["fields"] if t in ("hidden", "text") and n != "semester"}
@@ -364,19 +364,38 @@ class OcService:
             return name or f"oc-ressource-{resource_id}", ctype, data
         return self._run(ctx, fn)
 
-    def exam_results(self, ctx, student_id: str, query: str | None, max_files: int = 15) -> dict:
+    def exam_results(self, ctx, student_id: str, query: str | None, max_files: int = 40) -> dict:
         def fn(c: OcClient):
-            courses = parse_my_courses(c.get("/de/oc_event/course_list").text)
+            first = c.get("/de/oc_event/course_list")
+            courses = parse_my_courses(first.text)
+            try:   # Ergebnisse haengen oft an Pruefungskursen frueherer Semester -> "Alle Semester"
+                opts = semester_options(first.text)
+                label = next((t for t in opts if t.lower().startswith("alle")), None)
+                if label:
+                    action, data = semester_form(first.text, label)
+                    more = parse_my_courses(c.post(action if action.startswith("/") else "/de/oc_event/course_list",
+                                                   data).text)
+                    have = {x["course_id"] for x in courses}
+                    courses += [x for x in more if x["course_id"] not in have]
+            except OcError:
+                pass
+
+            def start(x):   # neueste zuerst (Datum aus dem Titel "(03.12.2026 - ...)")
+                m = re.search(r"\((\d{2})\.(\d{2})\.(\d{4})", x["title"])
+                return (m.group(3), m.group(2), m.group(1)) if m else ("0", "0", "0")
+            courses.sort(key=start, reverse=True)
             words = (query or "").lower().split()
             cand = [x for x in courses if re.search(r"ergebnis|klausur|pr[uü]fung|osce|testat|test\b", x["title"], re.I)]
             results, checked, files_seen = [], 0, 0
             for course in cand:
                 res = parse_resources(c.get(f"/de/node/{course['course_id']}/resource").text)
                 for f in res:
-                    hay = (course["title"] + " " + f["name"]).lower()
+                    hay = (course["title"] + " " + course.get("details", "") + " " + f["name"]).lower()
                     if not re.search(r"aushang|ergebnis|note|result|punkte|bewertung", hay):
                         continue
-                    if words and not all(w in hay for w in words):
+                    # Suchwoerter nur, wenn sie wirklich etwas aussagen (nicht "Modul", "und", "2")
+                    sig = [w for w in words if len(w) >= 4 and w not in ("modul", "noten", "note", "ergebnisse")]
+                    if sig and not any(w in hay for w in sig):
                         continue
                     if files_seen >= max_files:
                         break
