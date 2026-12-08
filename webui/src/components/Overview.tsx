@@ -62,8 +62,7 @@ export function Overview() {
 
   if (!ov) {
     return (
-      <section className="mt-10 w-full">
-        <SectionHead>Für dich gerade wichtig</SectionHead>
+      <section className="w-full">
         {err ? <p className="mt-3 text-sm text-zinc-500">Überblick gerade nicht verfügbar ({err}).</p> : <Skeleton />}
       </section>
     );
@@ -75,9 +74,9 @@ export function Overview() {
   ].sort((a, b) => a.date.localeCompare(b.date)).slice(0, 7);
 
   return (
-    <section className="mt-10 w-full">
+    <section className="w-full">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <SectionHead>Für dich gerade wichtig</SectionHead>
+        {ov.stage.key && <span className="text-sm text-zinc-500">Dein Abschnitt:</span>}
         <StagePicker ov={ov} onChoose={choose} disabled={busy} />
         <button onClick={() => load(true)} disabled={busy} title={`Stand ${ov.generated} – neu laden`}
           className="ml-auto inline-flex cursor-pointer items-center gap-1 text-xs text-zinc-400 transition hover:text-zinc-600 disabled:cursor-default dark:hover:text-zinc-200">
@@ -160,10 +159,6 @@ export function Overview() {
       </p>
     </section>
   );
-}
-
-function SectionHead({ children }: { children: ReactNode }) {
-  return <h2 className="text-[15px] font-semibold tracking-tight">{children}</h2>;
 }
 
 function StagePicker({ ov, onChoose, disabled }: { ov: Ov; onChoose: (k: string) => void; disabled: boolean }) {

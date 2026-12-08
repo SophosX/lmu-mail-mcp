@@ -1,4 +1,4 @@
-import { BarChart3, Lightbulb, Lock, LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
+import { BarChart3, CalendarClock, Lightbulb, Lock, LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, type Me } from "../lib/api";
 import { useLocation } from "../lib/router";
@@ -24,6 +24,7 @@ export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () 
   }, []);
   const nav = [
     { to: "/", label: "Suche", icon: Search, active: path === "/" },
+    { to: "/fuer-dich", label: "Für dich", icon: CalendarClock, active: path === "/fuer-dich" },
     { to: "/quellen", label: "Quellen", icon: RefreshCw, active: path === "/quellen" },
     { to: "/wuensche", label: "Feedback & Wünsche", icon: Lightbulb, active: path === "/wuensche" },
     ...(me.admin ? [{ to: "/admin", label: "Dashboard", icon: BarChart3, active: path === "/admin" }] : []),

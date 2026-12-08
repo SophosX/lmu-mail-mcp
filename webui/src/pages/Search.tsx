@@ -2,7 +2,6 @@ import { ArrowRight, Award, CalendarDays, ChevronDown, Download, Eye, FileArchiv
 import { useEffect, useMemo, useState } from "react";
 import { Header } from "../components/Header";
 import { Logo } from "../components/Logo";
-import { Overview } from "../components/Overview";
 import { AiAnswer } from "../components/AiAnswer";
 import { ActionBar, learnHref } from "../components/ActionBar";
 import { AltfrageCard, docHref, HitItem, MailItem, TelegramItem } from "../components/Results";
@@ -70,15 +69,19 @@ function Home({ me, onLogout, onSearch }: { me: Me; onLogout: () => void; onSear
     <div className="flex min-h-dvh flex-col">
       <div aria-hidden className="pointer-events-none fixed inset-x-0 top-0 -z-10 h-[560px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.12),transparent_65%)] dark:bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.18),transparent_65%)]" />
       <Header me={me} onLogout={onLogout} bare />
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center px-5 pt-[8vh] pb-16">
+      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center px-5 pt-[10vh] pb-16">
         <Logo size="xl" />
         <p className="mt-3 text-center text-zinc-500 dark:text-zinc-400">
           {first ? `Hallo ${first}! ` : ""}Frag alles rund ums Studium – Noten, Stundenplan, Lernen, Dateien, Mails.
         </p>
         <div className="mt-8 w-full max-w-2xl"><SearchBox onSubmit={onSearch} autoFocus placeholders={PLACEHOLDERS} /></div>
-        <div className="mt-5"><ModeToggle ai={me.ai} /></div>
-        <Overview />
-        <h2 className="mt-12 w-full text-[15px] font-semibold tracking-tight">Das kannst du fragen</h2>
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+          <ModeToggle ai={me.ai} />
+          <Link to="/fuer-dich" className="inline-flex items-center gap-1.5 rounded-full bg-zinc-100/80 px-3.5 py-1.5 text-[13px] text-zinc-500 transition hover:bg-accent-50 hover:text-accent-700 dark:bg-zinc-900 dark:hover:bg-accent-500/10 dark:hover:text-accent-200">
+            <CalendarDays className="h-3.5 w-3.5 text-accent-500" /> Für dich: Termine & Fristen <ArrowRight className="h-3 w-3" />
+          </Link>
+        </div>
+        <h2 className="mt-10 w-full text-[15px] font-semibold tracking-tight">Das kannst du fragen</h2>
         <div className="mt-3 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
           {CATEGORIES.filter((c) => !c.need || (c.need === "altfragen" ? sync?.altfragen.state === "ok" : sync?.telegram.state === "ok"))
             .map((c) => (
