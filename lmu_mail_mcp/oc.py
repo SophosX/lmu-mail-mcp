@@ -332,7 +332,8 @@ def filter_student_rows(text: str, student_id: str | None) -> tuple[str, dict]:
             out.append(line)
             continue
         toks = line.split()
-        if toks[0] == student_id:
+        # campusLMU: Matrikelnummern jetzt 9-stellig mit fuehrender 0 (12345678 -> 012345678) - beides erkennen
+        if toks[0].lstrip("0") == str(student_id).strip().lstrip("0"):
             out.append(">>> " + line.strip() + "  <<< (eigene Zeile)")
             own.append(line.strip())
             continue
