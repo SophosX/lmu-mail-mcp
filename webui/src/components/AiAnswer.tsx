@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { streamAnswer, type AiActions, type AiSource, type AiStatus } from "../lib/api";
 import { cn } from "../lib/utils";
 import { AiThinking } from "./AiThinking";
+import { BrokenCard, BuildingCard, MdTable, NotenCard, NotenLegend, type NotenData } from "./RichBlocks";
 import { SearchProgress } from "./SearchProgress";
 import { docHref } from "./Results";
 import { SourceIcon, sourceKey } from "./SourceIcon";
@@ -88,10 +89,36 @@ function Inline({ text: raw, sources, q }: { text: string; sources: AiSource[]; 
 }
 
 function Rendered({ text, sources, q }: { text: string; sources: AiSource[]; q: string }) {
-  const blocks: { type: "p" | "ul"; lines: string[] }[] = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
+  // 1) Codebloecke (```studi-noten …```) als Karten, 2) Tabellen, 3) Absaetze/Stichpunkte
+  type Block = { type: "p" | "ul" | "table" | "card" | "building"; lines: string[]; data?: NotenData | null };
+  const blocks: Block[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const fence = line.match(/^```\s*([\w-]*)/);
+    if (fence) {
+      const kind = fence[1];
+      const body: string[] = [];
+      let closed = false;
+      for (i = i + 1; i < lines.length; i++) {
+        if (lines[i].trim().startsWith("```")) { closed = true; break; }
+        body.push(lines[i]);
+      }
+      if (!closed) { blocks.push({ type: "building", lines: [] }); continue; }
+      if (kind === "studi-noten") {
+        let data: NotenData | null = null;
+        try { data = JSON.parse(body.join("\n")); } catch { data = null; }
+        blocks.push({ type: "card", lines: [], data: data && Array.isArray(data.pruefungen) ? data : null });
+      }
+      continue;
+    }
     if (!line) continue;
+    if (line.startsWith("|")) {
+      const last = blocks[blocks.length - 1];
+      if (last?.type === "table") last.lines.push(line);
+      else blocks.push({ type: "table", lines: [line] });
+      continue;
+    }
     const li = line.match(/^[-•*]\s+(.*)/);
     if (li) {
       const last = blocks[blocks.length - 1];
@@ -99,12 +126,15 @@ function Rendered({ text, sources, q }: { text: string; sources: AiSource[]; q: 
       else blocks.push({ type: "ul", lines: [li[1]] });
     } else blocks.push({ type: "p", lines: [line] });
   }
+  const cell = (c: string) => <Inline text={c} sources={sources} q={q} />;
   return (
     <div className="space-y-3 text-[15.5px] leading-[1.7] text-zinc-700 dark:text-zinc-300">
-      {blocks.map((b, i) =>
-        b.type === "p" ? (
-          <p key={i}><Inline text={b.lines[0]} sources={sources} q={q} /></p>
-        ) : (
+      {blocks.map((b, i) => {
+        if (b.type === "building") return <BuildingCard key={i} />;
+        if (b.type === "card") return b.data ? <div key={i}><NotenCard data={b.data} /><NotenLegend data={b.data} /></div> : <BrokenCard key={i} />;
+        if (b.type === "table") return b.lines.length >= 2 ? <MdTable key={i} lines={b.lines} cell={cell} /> : <p key={i}>{cell(b.lines[0])}</p>;
+        if (b.type === "p") return <p key={i}><Inline text={b.lines[0]} sources={sources} q={q} /></p>;
+        return (
           <ul key={i} className="space-y-1.5">
             {b.lines.map((l, j) => (
               <li key={j} className="flex gap-2.5">
@@ -113,8 +143,8 @@ function Rendered({ text, sources, q }: { text: string; sources: AiSource[]; q: 
               </li>
             ))}
           </ul>
-        ),
-      )}
+        );
+      })}
     </div>
   );
 }
@@ -243,7 +273,7 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
   if (!ai.available || !ai.enabled) return null;
   if (state === "empty") return null;
 
-  const long = text.length > 700;
+  const long = text.length > 700 && !text.includes("```studi-") && !/^\|/m.test(text);
   const citedNums = new Set([...text.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])));
   const hiddenCount = sources.filter((x) => !citedNums.has(x.n)).length;
   return (

@@ -76,5 +76,21 @@ from lmu_mail_mcp.server import App  # noqa: E402
 
 app = App(cfg)
 app.store.set_flag(USER, "oc_checked")
+
+import os  # noqa: E402
+if os.environ.get("STUDI_DEMO_ANSWER"):      # feste KI-Antwort fuer UI-Tests (keine API-Kosten)
+    canned = open(os.environ["STUDI_DEMO_ANSWER"]).read()
+
+    async def fake_stream(prompt, **kw):
+        import asyncio
+        yield {"type": "tool", "name": "noten_oc", "label": "liest deine OC-Ergebnisse"}
+        await asyncio.sleep(1.2)
+        yield {"type": "tool_done", "name": "noten_oc", "summary": "14 Ergebnisse"}
+        for i in range(0, len(canned), 40):
+            yield {"type": "delta", "text": canned[i:i + 40]}
+            await asyncio.sleep(0.02)
+        yield {"type": "done", "stop_reason": "end_turn", "cost_usd": 0.0,
+               "usage": {"in": 0, "out": 0, "cache_read": 0, "cache_write": 0, "searches": 0}, "tools": ["noten_oc"]}
+    app.ki.stream = fake_stream
 time.sleep(0.5)
 uvicorn.run(app.http_app(), host="127.0.0.1", port=PORT, log_level="warning")
