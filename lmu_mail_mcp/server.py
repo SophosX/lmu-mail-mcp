@@ -426,8 +426,11 @@ class App:
                                 self._jobs.add(key)
                             try:
                                 wis.index_moodle_course(self.wissen, self.moodle, ctx, c)
-                            except Exception:
-                                log.exception("Moodle-Index Kurs %s", c["course_id"])
+                            except Exception as ex:  # noqa: BLE001
+                                log.warning("Moodle-Index Kurs %s fehlgeschlagen: %s", c["course_id"], type(ex).__name__)
+                                # als erledigt vermerken -> nicht bei jeder Suche erneut (naechster Versuch in 6 h)
+                                self.wissen.run(f"moodle:{c['course_id']}", finished=time.time(),
+                                                note=f"Fehler: {type(ex).__name__}")
                             finally:
                                 with self._jobs_lock:
                                     self._jobs.discard(key)
@@ -1661,7 +1664,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     app = build_app()
     uvicorn.run(app.http_app(), host=app.cfg.listen_host, port=app.cfg.listen_port, proxy_headers=True,
-                forwarded_allow_ips="127.0.0.1", log_level="info", access_log=False)
+                forwarded_allow_ips="127.0.0.1", log_level="info", access_log=False,
+                timeout_graceful_shutdown=5)      # offene Datenstroeme (KI, MCP) halten den Neustart nicht auf
 
 
 if __name__ == "__main__":

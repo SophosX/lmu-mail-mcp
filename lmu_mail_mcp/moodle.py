@@ -39,6 +39,9 @@ BLOCKED_FN_RE = re.compile(
     r"get_submissions$|_grades_for_search|groups_for_search|core_user_|tokens|_keys?$|private", re.I)
 
 
+REST_MAX = 80 * 1024 * 1024
+
+
 class MoodleError(mwn.MwnError):
     pass
 
@@ -116,8 +119,11 @@ class MoodleService:
                                      data=urllib.parse.urlencode(data).encode(),
                                      headers={"User-Agent": mwn.USER_AGENT})
         try:
-            with urllib.request.urlopen(req, timeout=40) as r:
-                return json.loads(r.read(mwn.MAX_BODY))
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read(REST_MAX + 1)          # grosse Kurse liefern > 10 MB Inhaltsverzeichnis
+            if len(raw) > REST_MAX:
+                raise MoodleError("Moodle-Antwort zu gross.")
+            return json.loads(raw)
         except urllib.error.HTTPError as ex:
             raise MoodleError(f"Moodle antwortet mit HTTP {ex.code}.")
         except (urllib.error.URLError, TimeoutError) as ex:

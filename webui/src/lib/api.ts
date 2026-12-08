@@ -6,18 +6,28 @@ export class ApiError extends Error {
   }
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const RETRY = [1500, 3000, 5000, 8000];   // kurze Ausfaelle (Neustart beim Einspielen) still ueberbruecken
+
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
-  let r: Response;
-  try {
-    r = await fetch(path, {
-      ...init,
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Studi": "1", ...(init.headers || {}) },
-    });
-  } catch (e) {
-    if ((e as Error).name === "AbortError") throw e;
-    throw new ApiError(0, "Keine Verbindung zum Server. Bitte Internetverbindung prüfen.");
+  let r: Response | null = null;
+  const canRetry = !init.method || init.method === "GET";
+  for (let attempt = 0; ; attempt++) {
+    try {
+      r = await fetch(path, {
+        ...init,
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Studi": "1", ...(init.headers || {}) },
+      });
+      if (!(canRetry && [502, 503, 504].includes(r.status) && attempt < RETRY.length)) break;
+    } catch (e) {
+      if ((e as Error).name === "AbortError") throw e;
+      if (!(canRetry && attempt < RETRY.length)) throw new ApiError(0, "Keine Verbindung zum Server. Bitte Internetverbindung prüfen.");
+    }
+    await sleep(RETRY[attempt]);
   }
+  if (!r) throw new ApiError(0, "Keine Verbindung zum Server.");
+  if ([502, 503, 504].includes(r.status)) throw new ApiError(r.status, "studi. wird gerade aktualisiert – bitte in einer Minute nochmal versuchen.");
   let data: unknown = null;
   try {
     data = await r.json();
@@ -130,13 +140,19 @@ export async function streamAnswer(
   on: { sources: (s: AiSource[]) => void; source: (s: AiSource) => void; searching: () => void; delta: (t: string) => void; done: (d: { cached?: boolean; empty?: boolean }) => void; fail: (msg: string, status?: number) => void },
   signal: AbortSignal,
 ) {
-  let r: Response;
-  try {
-    r = await fetch(`/api/web/answer?${new URLSearchParams({ q })}`, { credentials: "same-origin", headers: { "X-Studi": "1" }, signal });
-  } catch (e) {
-    if ((e as Error).name !== "AbortError") on.fail("Keine Verbindung.");
-    return;
+  let r: Response | null = null;
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    try {
+      r = await fetch(`/api/web/answer?${new URLSearchParams({ q })}`, { credentials: "same-origin", headers: { "X-Studi": "1" }, signal });
+      if (![502, 503, 504].includes(r.status) || r.headers.get("content-type")?.includes("json")) break;
+    } catch (e) {
+      if ((e as Error).name === "AbortError") return;
+      if (attempt === 3) { on.fail("Keine Verbindung."); return; }
+    }
+    await sleep(RETRY[attempt]);
   }
+  if (!r) { on.fail("Keine Verbindung."); return; }
+  if ([502, 504].includes(r.status)) { on.fail("studi. wird gerade aktualisiert – gleich nochmal versuchen."); return; }
   if (!r.ok || !r.body) {
     let msg = `Fehler ${r.status}`;
     try { msg = (await r.json()).error || msg; } catch { /* leer */ }
