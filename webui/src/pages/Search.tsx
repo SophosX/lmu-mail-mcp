@@ -1,4 +1,4 @@
-import { ArrowRight, ChevronDown, Download, Eye, FileArchive, FileText, Info, Layers, Lock, Mail, MessageCircle, Sparkles } from "lucide-react";
+import { ArrowRight, Award, CalendarDays, ChevronDown, Download, Eye, FileArchive, FileText, FolderOpen, Info, Layers, Lock, Mail, MessageCircle, ScrollText, Sparkles, Stethoscope } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Header } from "../components/Header";
 import { Logo } from "../components/Logo";
@@ -14,8 +14,26 @@ import { api, ApiError, type AiActions, type Me, type SearchResult, type SyncSta
 import { navigate, useLocation } from "../lib/router";
 import { cn, queryTerms } from "../lib/utils";
 
-const EXAMPLES = ["Wann muss ich mich zurückmelden?", "Anmeldung Physikum", "Famulatur Bescheinigung", "PJ im Ausland",
-  "Präparierbesteck", "Krankmeldung bei Prüfung"];
+type Cat = { title: string; icon: typeof Sparkles; tint: string; need?: "altfragen" | "telegram"; q: string[] };
+const CATEGORIES: Cat[] = [
+  { title: "Noten & Prüfungen", icon: Award, tint: "text-indigo-600 bg-indigo-50 dark:bg-indigo-500/10 dark:text-indigo-300",
+    q: ["Welche Noten habe ich in Modul 23?", "Wann ist meine nächste Klausur?"] },
+  { title: "Stundenplan", icon: CalendarDays, tint: "text-emerald-600 bg-emerald-50 dark:bg-emerald-500/10 dark:text-emerald-300",
+    q: ["Was habe ich morgen?", "Wo ist mein Seminar am Donnerstag?"] },
+  { title: "Lernen", icon: Layers, tint: "text-violet-600 bg-violet-50 dark:bg-violet-500/10 dark:text-violet-300",
+    q: ["Erstelle Lernkarten zu den Neurologie-Folien", "Quiz mich zu Herzinsuffizienz"] },
+  { title: "Altfragen", icon: ScrollText, tint: "text-fuchsia-600 bg-fuchsia-50 dark:bg-fuchsia-500/10 dark:text-fuchsia-300", need: "altfragen",
+    q: ["Altfragen zum Schilddrüsenkarzinom", "Welche Altfragen gibt es zu Amiodaron?"] },
+  { title: "Dateien & Zusammenfassungen", icon: FolderOpen, tint: "text-amber-600 bg-amber-50 dark:bg-amber-500/10 dark:text-amber-300",
+    q: ["Seminarfolien Psychiatrie", "Zusammenfassung Kardio aus dem Studi-Drive"] },
+  { title: "Mail & Telegram", icon: Mail, tint: "text-rose-600 bg-rose-50 dark:bg-rose-500/10 dark:text-rose-300",
+    q: ["Was hat mir das Prüfungsamt geschrieben?", "Was wurde in der Telegram-Gruppe zur Klausur gesagt?"] },
+  { title: "Studienorganisation", icon: Stethoscope, tint: "text-sky-600 bg-sky-50 dark:bg-sky-500/10 dark:text-sky-300",
+    q: ["Wie melde ich mich fürs PJ an?", "Famulatur im Ausland anrechnen lassen"] },
+  { title: "Fachfragen", icon: Sparkles, tint: "text-cyan-600 bg-cyan-50 dark:bg-cyan-500/10 dark:text-cyan-300",
+    q: ["Nebenwirkungen von Amiodaron", "Welche Autoantikörper sind typisch für Lupus?"] },
+];
+export const PLACEHOLDERS = CATEGORIES.flatMap((c) => c.q);
 
 type Filter = "alle" | SourceKey;
 
@@ -51,20 +69,32 @@ function Home({ me, onLogout, onSearch }: { me: Me; onLogout: () => void; onSear
     <div className="flex min-h-dvh flex-col">
       <div aria-hidden className="pointer-events-none fixed inset-x-0 top-0 -z-10 h-[560px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.12),transparent_65%)] dark:bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.18),transparent_65%)]" />
       <Header me={me} onLogout={onLogout} bare />
-      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center px-5 pt-[12vh] pb-16">
+      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center px-5 pt-[10vh] pb-16">
         <Logo size="xl" />
         <p className="mt-3 text-center text-zinc-500 dark:text-zinc-400">
-          {first ? `Hallo ${first}! ` : ""}Was willst du übers Studium wissen?
+          {first ? `Hallo ${first}! ` : ""}Frag alles rund ums Studium – Noten, Stundenplan, Lernen, Dateien, Mails.
         </p>
-        <div className="mt-8 w-full"><SearchBox onSubmit={onSearch} autoFocus /></div>
+        <div className="mt-8 w-full max-w-2xl"><SearchBox onSubmit={onSearch} autoFocus placeholders={PLACEHOLDERS} /></div>
         <div className="mt-5"><ModeToggle ai={me.ai} /></div>
-        <div className="mt-8 flex flex-wrap justify-center gap-2">
-          {EXAMPLES.map((e) => (
-            <button key={e} onClick={() => onSearch(e)}
-              className="cursor-pointer rounded-full border border-zinc-200 bg-white/70 px-3.5 py-1.5 text-sm text-zinc-600 transition hover:border-accent-200 hover:bg-accent-50 hover:text-accent-700 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400 dark:hover:border-accent-500/30 dark:hover:bg-accent-500/10 dark:hover:text-accent-300">
-              {e}
-            </button>
-          ))}
+        <div className="mt-10 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
+          {CATEGORIES.filter((c) => !c.need || (c.need === "altfragen" ? sync?.altfragen.state === "ok" : sync?.telegram.state === "ok"))
+            .map((c) => (
+              <div key={c.title} className="group rounded-2xl border border-zinc-200/80 bg-white/70 p-4 text-left backdrop-blur transition hover:border-zinc-300 hover:shadow-[0_4px_20px_-8px_rgba(0,0,0,0.12)] dark:border-zinc-800 dark:bg-zinc-900/50 dark:hover:border-zinc-700">
+                <div className="mb-2.5 flex items-center gap-2.5">
+                  <span className={cn("flex h-8 w-8 items-center justify-center rounded-lg", c.tint)}><c.icon className="h-4 w-4" /></span>
+                  <span className="text-[14px] font-semibold">{c.title}</span>
+                </div>
+                <div className="space-y-1">
+                  {c.q.map((q) => (
+                    <button key={q} onClick={() => onSearch(q)}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13.5px] text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100">
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-zinc-300 transition group-hover:text-accent-500" />
+                      <span className="truncate">{q}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
         </div>
         <SyncLine sync={sync} />
       </main>

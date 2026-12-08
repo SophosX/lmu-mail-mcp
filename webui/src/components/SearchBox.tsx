@@ -3,9 +3,23 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "../lib/utils";
 
 export function SearchBox({
-  initial = "", onSubmit, size = "lg", autoFocus, busy,
-}: { initial?: string; onSubmit: (q: string) => void; size?: "lg" | "md"; autoFocus?: boolean; busy?: boolean }) {
+  initial = "", onSubmit, size = "lg", autoFocus, busy, placeholders,
+}: { initial?: string; onSubmit: (q: string) => void; size?: "lg" | "md"; autoFocus?: boolean; busy?: boolean; placeholders?: string[] }) {
   const [q, setQ] = useState(initial);
+  const [ph, setPh] = useState("");
+  useEffect(() => {   // Platzhalter tippt reihum Beispiele vor
+    if (!placeholders?.length) return;
+    let i = Math.floor(Math.random() * placeholders.length), pos = 0, dir = 1, wait = 0;
+    const t = setInterval(() => {
+      const target = placeholders[i % placeholders.length];
+      if (wait > 0) { wait--; return; }
+      pos += dir;
+      if (pos >= target.length) { dir = -1; wait = 28; }
+      if (pos <= 0) { dir = 1; i++; wait = 4; }
+      setPh(target.slice(0, Math.max(0, pos)));
+    }, 45);
+    return () => clearInterval(t);
+  }, [placeholders]);
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => setQ(initial), [initial]);
   useEffect(() => {
@@ -48,7 +62,7 @@ export function SearchBox({
         onChange={(e) => setQ(e.target.value)}
         autoFocus={autoFocus}
         enterKeyHint="search"
-        placeholder="Frag einfach – z. B. „Wann muss ich mich zurückmelden?“"
+        placeholder={placeholders?.length ? (ph ? `${ph}▏` : "Frag einfach …") : "Frag einfach – z. B. „Wann ist meine nächste Klausur?“"}
         aria-label="Suche"
         className={cn("h-full min-w-0 flex-1 bg-transparent px-3 outline-none placeholder:text-zinc-400 dark:placeholder:text-zinc-500", lg ? "text-[17px]" : "text-[15px]")}
       />
