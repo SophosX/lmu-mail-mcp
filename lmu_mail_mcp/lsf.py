@@ -139,8 +139,24 @@ class LsfService:
                 s = _Session(src=src, http=mwn.Http(bind={LSF_HOST: src}, timeout=45), logged_in=False, used=0)
                 self._sessions[ctx.grant_id] = s
             s.used = time.time()
-            return fn(LsfClient(s, ctx))
+            res = fn(LsfClient(s, ctx))
+            if s.logged_in and self.store is not None:
+                self.store.set_flag(ctx.email, "lsf_ok")      # fuer die Quellen-Uebersicht
+            return res
         return self.access.run(ctx, inner)
+
+    def check(self, ctx) -> dict:
+        """Anmeldung pruefen und Studiengaenge im Notenspiegel auflisten (fuer die Quellen-Seite)."""
+        def fn(c: LsfClient):
+            start = c.get("/qisserver/rds?state=user&type=0")
+            m = re.search(r'href="([^"]*state=htmlbesch[^"]*subitem=notenspiegel[^"]*)"', start.text)
+            progs = []
+            if m:
+                ns = c.get(html.unescape(m.group(1)).replace(LSF_BASE, ""))
+                progs = [_clean(t) for _h, t in re.findall(
+                    r'<a[^>]+href="([^"]*state=htmlbesch[^"]*next=list\.vm[^"]*)"[^>]*>(.*?)</a>', ns.text, re.S)]
+            return {"logged_in": c._logged_in(start), "programs": progs}
+        return self._run(ctx, fn)
 
     def page(self, ctx, path: str, max_chars: int = 20000, login: bool = True) -> dict:
         if path.startswith(LSF_BASE):

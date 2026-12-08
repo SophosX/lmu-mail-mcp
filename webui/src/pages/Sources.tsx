@@ -158,6 +158,23 @@ export function SourcesPage({ me, onLogout }: { me: Me; onLogout: () => void }) 
               </> : <p>Altfragen sind nur mit persönlicher Freigabe verfügbar.</p>}
             </SourceCard>
 
+            <SourceCard k="lsf" title="LSF (Notenspiegel)" shared="privat"
+              status={<Status tone={s.lsf?.state === "ok" ? "green" : "amber"}>{s.lsf?.state === "ok" ? "verbunden" : "noch nicht geprüft"}</Status>}
+              action={<Button variant="secondary" size="sm" onClick={() => refresh("lsf")} disabled={!!busy}>
+                {busy === "lsf" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Jetzt prüfen
+              </Button>}>
+              <p>Offizieller Notenspiegel des Prüfungsamts – die KI liest ihn bei Notenfragen live (über dein Uni-VPN).</p>
+              {s.lsf?.last_check && <Row label="zuletzt verbunden" value={fmtAgo(s.lsf.last_check)} />}
+              {(s.lsf?.programs ?? []).map((p) => <div key={p} className="truncate pl-2 text-xs text-zinc-500">· {p}</div>)}
+            </SourceCard>
+
+            <SourceCard k="drive" title="Studi-Drive" shared="geteilt"
+              status={<Status tone={s.drive?.state === "ok" ? "green" : "neutral"}>{s.drive?.state === "ok" ? "aktiv" : "wird eingerichtet"}</Status>}>
+              <p>Zusammenfassungen & Material von Studierenden (Google Drive) – durchsuchbar, Download direkt bei Google.</p>
+              <Row label="Dateien" value={(s.drive?.files ?? 0).toLocaleString("de-DE")} />
+              <Row label="zuletzt abgeglichen" value={s.drive?.last_update ? fmtAgo(s.drive.last_update) : "–"} />
+            </SourceCard>
+
             <SourceCard k="mail" title="LMU-Mail" shared="privat"
               status={<Status tone="green">verbunden</Status>}>
               <Row label="Postfach" value={<span className="break-all">{s.mail.address}</span>} />

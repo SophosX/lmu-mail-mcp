@@ -85,6 +85,8 @@ function SyncLine({ sync }: { sync: SyncStatus | null }) {
     { k: "moodle", text: sync.moodle.state === "ok" ? `${(sync.moodle.indexed ?? 0) + (sync.moodle.shared_open_courses ?? 0)} Kurse` : "Moodle", on: sync.moodle.state === "ok" },
     { k: "telegram", text: sync.telegram.state === "ok" ? `${sync.telegram.groups?.length ?? 0} Gruppen` : "Telegram", on: sync.telegram.state === "ok" },
     { k: "mail", text: "Mail", on: true },
+    { k: "drive", text: sync.drive?.files ? `${sync.drive.files} Drive-Dateien` : "Studi-Drive", on: sync.drive?.state === "ok" },
+    { k: "lsf", text: "LSF", on: sync.lsf?.state === "ok" },
   ];
   return (
     <Link to="/quellen" className="group mt-14 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 rounded-2xl px-4 py-3 text-[13px] text-zinc-500 transition hover:bg-zinc-50 dark:hover:bg-zinc-900/60">
@@ -137,14 +139,16 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
   }, [q]);
 
   const wissen = res?.wissen ?? [];
-  const byKey = (k: SourceKey) => wissen.filter((h) => sourceKey(h.source, h.scope) === k);
+  const byKey = (k: SourceKey) => wissen.filter((h) => sourceKey(h.source, h.scope, h.collection) === k);
   const counts: Record<Filter, number> = {
     alle: 0, web: byKey("web").length, oc: byKey("oc").length, moodle: byKey("moodle").length,
     altfragen: res?.altfragen?.length ?? 0, telegram: res?.telegram?.length ?? 0, mail: mail?.length ?? 0,
+    drive: wissen.filter((h) => h.collection === "studi-drive").length, lsf: 0,
   };
   counts.alle = wissen.length + counts.altfragen + counts.telegram + counts.mail;
+  counts.web = byKey("web").length;
   const setFilter = (f: Filter) => navigate(`/?${new URLSearchParams(f === "alle" ? { q } : { q, f })}`, true);
-  const list = filter === "alle" ? wissen : ["web", "oc", "moodle"].includes(filter) ? byKey(filter as SourceKey) : [];
+  const list = filter === "alle" ? wissen : ["web", "oc", "moodle", "drive"].includes(filter) ? byKey(filter as SourceKey) : [];
   const rank = (h: WissenHit) => { const i = cited.indexOf(h.url); return i < 0 ? 999 : i; };
   const fresh = list.filter((h) => !h.possibly_outdated).map((h, i) => [h, i] as const)
     .sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([h]) => h);   // von der KI zitierte zuerst
@@ -181,7 +185,7 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
       </Header>
       <div className="sticky top-16 z-20 border-b border-zinc-200/70 bg-white/85 backdrop-blur-xl dark:border-zinc-800/70 dark:bg-zinc-950/80">
         <div className="mx-auto flex max-w-6xl gap-5 overflow-x-auto px-4 sm:px-6 [scrollbar-width:none]">
-          {(["alle", "web", "oc", "moodle", "altfragen", "telegram", "mail"] as Filter[]).map((f) => {
+          {(["alle", "web", "drive", "oc", "moodle", "altfragen", "telegram", "mail"] as Filter[]).map((f) => {
             const n = counts[f];
             const pending = f === "mail" ? mail === null : !res;
             if (f !== "alle" && !pending && n === 0) return null;

@@ -605,6 +605,15 @@ class WebApi:
         out["altfragen"] = {"state": "ok" if subs else "keine", "questions": sum(x["questions"] for x in subs),
                             "subjects": len(subs)}
         out["mail"] = {"state": "ok", "address": g.email}
+        # LSF (offizieller Notenspiegel, ueber das eduVPN) - Status aus der letzten erfolgreichen Anmeldung
+        lsf_ts = store.get_flag(g.email, "lsf_ok")
+        progs = store.get_flag(g.email, "lsf_programs")
+        out["lsf"] = {"state": "ok" if lsf_ts else "unbekannt", "last_check": _fmt_ts(lsf_ts),
+                      "programs": json.loads(userkeys.get(store, ctx, "lsf_programs") or "[]") if progs else []}
+        # Studi-Drive (Zusammenfassungen) - geteilte Quelle
+        drive = stats.get(("studi-drive", "public"), {})
+        out["drive"] = {"state": "ok" if drive.get("docs") else "leer", "files": drive.get("docs", 0),
+                        "last_update": _fmt_ts(runs.get("studi-drive", {}).get("finished"))}
         return out
 
     def _moodle_status(self, ctx: GrantCtx, runs: dict) -> dict:
@@ -631,6 +640,17 @@ class WebApi:
         notes: list[str] = []
         if what in ("moodle", "oc", "all"):
             await anyio.to_thread.run_sync(lambda: self.app._wissen_scopes(ctx, notes, kick=True))
+        if what in ("lsf", "all"):
+            try:
+                res = await anyio.to_thread.run_sync(lambda: self.app.lsf.check(ctx))
+                if res["logged_in"]:
+                    userkeys.put(self.store, ctx, "lsf_programs", json.dumps(res["programs"], ensure_ascii=False))
+                    self.store.set_flag(g.email, "lsf_programs")
+                    notes.append(f"LSF verbunden: {', '.join(res['programs']) or 'Notenspiegel erreichbar'}.")
+                else:
+                    notes.append("LSF: Anmeldung nicht bestaetigt.")
+            except mwn.MwnError as ex:
+                notes.append(f"LSF: {ex}")
         if what in ("calendar", "all") and self.cfg.enable_calendar:
             try:
                 await anyio.to_thread.run_sync(lambda: self.app.calendar.events(ctx, refresh=True))

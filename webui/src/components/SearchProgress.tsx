@@ -3,10 +3,11 @@ import { useEffect, useState } from "react";
 import { SOURCES, SourceIcon, type SourceKey } from "./SourceIcon";
 import { cn } from "../lib/utils";
 
-const ORDER: SourceKey[] = ["web", "oc", "moodle", "altfragen", "telegram", "mail"];
+const ORDER: SourceKey[] = ["web", "oc", "moodle", "drive", "altfragen", "telegram", "mail"];
 const VERB: Record<SourceKey, string> = {
   web: "Webseiten von LMU, Fakultät & Fachschaft", oc: "OC-Campusportal", moodle: "deine Moodle-Kurse",
   altfragen: "Altfragen", telegram: "deine Telegram-Gruppen", mail: "dein Postfach",
+  drive: "Studi-Drive (Zusammenfassungen)", lsf: "LSF",
 };
 
 /** Live-Anzeige waehrend der Suche: Quellen leuchten nacheinander auf und haken sich ab, sobald sie fertig sind. */

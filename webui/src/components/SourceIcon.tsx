@@ -1,7 +1,7 @@
-import { Globe, GraduationCap, Mail, MessageCircle, ScrollText, Stethoscope } from "lucide-react";
+import { Award, FolderOpen, Globe, GraduationCap, Mail, MessageCircle, ScrollText, Stethoscope } from "lucide-react";
 import { cn } from "../lib/utils";
 
-export type SourceKey = "web" | "oc" | "moodle" | "altfragen" | "telegram" | "mail";
+export type SourceKey = "web" | "oc" | "moodle" | "altfragen" | "telegram" | "mail" | "lsf" | "drive";
 
 export const SOURCES: Record<SourceKey, { label: string; icon: typeof Globe; tint: string }> = {
   web: { label: "Web", icon: Globe, tint: "bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-400" },
@@ -10,9 +10,12 @@ export const SOURCES: Record<SourceKey, { label: string; icon: typeof Globe; tin
   altfragen: { label: "Altfragen", icon: ScrollText, tint: "bg-violet-50 text-violet-600 dark:bg-violet-500/10 dark:text-violet-400" },
   telegram: { label: "Telegram", icon: MessageCircle, tint: "bg-cyan-50 text-cyan-600 dark:bg-cyan-500/10 dark:text-cyan-400" },
   mail: { label: "Mail", icon: Mail, tint: "bg-rose-50 text-rose-600 dark:bg-rose-500/10 dark:text-rose-400" },
+  lsf: { label: "LSF", icon: Award, tint: "bg-indigo-50 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-400" },
+  drive: { label: "Studi-Drive", icon: FolderOpen, tint: "bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400" },
 };
 
-export function sourceKey(source: string, scope?: string): SourceKey {
+export function sourceKey(source: string, scope?: string, collection?: string): SourceKey {
+  if (collection === "studi-drive") return "drive";
   const s = (scope || source).toLowerCase();
   if (s === "mail") return "mail";
   if (s === "telegram") return "telegram";

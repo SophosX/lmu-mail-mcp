@@ -31,7 +31,7 @@ export function LiveBadge({ hit }: { hit: { live_check?: string; last_checked?: 
 }
 
 function parts(h: WissenHit) {
-  const k = sourceKey(h.source, h.scope);
+  const k = sourceKey(h.source, h.scope, h.collection);
   const segs = h.title.split(" › ");
   const title = (h.display_title || h.title).split(" › ").pop() || h.title;
   const where = k === "moodle" ? segs.slice(0, -1).join(" › ") || "Moodle" : COLLECTIONS[h.collection] || hostOf(h.url);

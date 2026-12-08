@@ -120,6 +120,8 @@ export type SyncStatus = {
   telegram: { state: string; account?: string; groups?: string[] };
   altfragen: { state: string; questions: number; subjects: number };
   mail: { state: string; address: string };
+  lsf: { state: string; last_check: string | null; programs: string[] };
+  drive: { state: string; files: number; last_update: string | null };
 };
 
 export const api = {
