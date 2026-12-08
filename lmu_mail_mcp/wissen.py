@@ -571,6 +571,22 @@ _EXPORT = {"application/vnd.google-apps.document": "text/plain",
                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
 
 
+# Google-API-Schluessel sind auf die IPv4-Adresse des Servers beschraenkt -> googleapis.com immer per IPv4
+import socket as _socket  # noqa: E402
+_orig_getaddrinfo = _socket.getaddrinfo
+
+
+def _getaddrinfo_v4_for_google(host, *args, **kwargs):
+    res = _orig_getaddrinfo(host, *args, **kwargs)
+    if isinstance(host, str) and host.endswith("googleapis.com"):
+        v4 = [r for r in res if r[0] == _socket.AF_INET]
+        return v4 or res
+    return res
+
+
+_socket.getaddrinfo = _getaddrinfo_v4_for_google
+
+
 def google_key() -> str | None:
     try:
         return json.loads(GOOGLE_KEY_FILE.read_text()).get("api_key") or None
