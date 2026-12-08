@@ -57,3 +57,56 @@
   animation: shimmer-x 1.6s linear infinite;
 }
 @keyframes shimmer-x { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+
+/* ---- Live-Suche: Animationen ---- */
+@property --angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
+@keyframes spin-angle { to { --angle: 360deg; } }
+.glow-border {
+  position: relative;
+  border-radius: 1.25rem;
+  background: var(--glow-bg, white);
+  isolation: isolate;
+}
+.dark .glow-border { --glow-bg: rgb(9 9 11); }
+.glow-border::before {
+  content: "";
+  position: absolute;
+  inset: -1.5px;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: conic-gradient(from var(--angle), #6366f1, #a855f7, #ec4899, #22d3ee, #6366f1);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: spin-angle 3s linear infinite;
+  z-index: -1;
+}
+.glow-border::after {
+  content: "";
+  position: absolute;
+  inset: -12px;
+  border-radius: 2rem;
+  background: conic-gradient(from var(--angle), #6366f133, #a855f733, #ec489922, #22d3ee33, #6366f133);
+  filter: blur(18px);
+  animation: spin-angle 3s linear infinite;
+  z-index: -2;
+}
+@keyframes orb {
+  0%, 100% { transform: scale(1) rotate(0deg); border-radius: 46% 54% 52% 48% / 50% 46% 54% 50%; }
+  33% { transform: scale(1.08) rotate(120deg); border-radius: 54% 46% 44% 56% / 46% 56% 44% 54%; }
+  66% { transform: scale(0.95) rotate(240deg); border-radius: 48% 52% 58% 42% / 56% 44% 56% 44%; }
+}
+.ai-orb {
+  background: conic-gradient(from 0deg, #6366f1, #a855f7, #ec4899, #22d3ee, #6366f1);
+  animation: orb 4s ease-in-out infinite;
+  box-shadow: 0 0 24px #8b5cf666, inset 0 0 12px #ffffff55;
+}
+@keyframes ticker-in { from { opacity: 0; transform: translateY(8px); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } }
+.ticker-in { animation: ticker-in 0.35s ease-out both; }
+@keyframes pop { 0% { transform: scale(0.4); opacity: 0; } 70% { transform: scale(1.15); opacity: 1; } 100% { transform: scale(1); } }
+.pop { animation: pop 0.35s cubic-bezier(.2,.8,.3,1.4) both; }
+@keyframes pulse-ring { 0% { box-shadow: 0 0 0 0 rgb(99 102 241 / 0.45); } 100% { box-shadow: 0 0 0 10px rgb(99 102 241 / 0); } }
+.pulse-ring { animation: pulse-ring 1.2s ease-out infinite; }
+@keyframes text-fade { from { opacity: 0; } to { opacity: 1; } }
+.stream-fade > * { animation: text-fade 0.4s ease-out both; }
+.caret-glow { box-shadow: 0 0 10px 2px rgb(99 102 241 / 0.6); }

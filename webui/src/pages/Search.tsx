@@ -4,7 +4,8 @@ import { Header } from "../components/Header";
 import { Logo } from "../components/Logo";
 import { AiAnswer } from "../components/AiAnswer";
 import { ActionBar, learnHref } from "../components/ActionBar";
-import { AltfrageCard, docHref, HitItem, MailItem, SkeletonResults, TelegramItem } from "../components/Results";
+import { AltfrageCard, docHref, HitItem, MailItem, TelegramItem } from "../components/Results";
+import { SearchProgress } from "../components/SearchProgress";
 import { Timeline } from "../components/Timeline";
 import { SearchBox } from "../components/SearchBox";
 import { SOURCES, SourceIcon, sourceKey, type SourceKey } from "../components/SourceIcon";
@@ -241,7 +242,8 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
           )}
           {filter === "alle" && (res?.timeline?.length ?? 0) > 0 && <Timeline items={res!.timeline!} q={q} compact={me.ai.available && me.ai.enabled} />}
           {err && <div className="rounded-2xl bg-rose-50 p-4 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300">{err}</div>}
-          {!res && !err && <SkeletonResults />}
+          {!res && !err && !(me.ai.available && me.ai.enabled) && <SearchProgress q={q} mainDone={!!res} mailDone={mail !== null} />}
+
 
           {res && list.length > 0 && filter === "alle" && personalAi && !showPages && (
             <button onClick={() => setShowPages(true)} className="flex w-full cursor-pointer items-center justify-between rounded-2xl border border-dashed border-zinc-200 px-4 py-3 text-sm text-zinc-500 transition hover:border-zinc-300 hover:text-zinc-800 dark:border-zinc-800 dark:hover:text-zinc-200">

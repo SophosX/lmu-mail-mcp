@@ -2,6 +2,8 @@ import { ArrowUp, BookOpen, CalendarDays, Check, ChevronDown, Globe, GraduationC
 import { Fragment, useEffect, useRef, useState } from "react";
 import { streamAnswer, type AiActions, type AiSource, type AiStatus } from "../lib/api";
 import { cn } from "../lib/utils";
+import { AiThinking } from "./AiThinking";
+import { SearchProgress } from "./SearchProgress";
 import { docHref } from "./Results";
 import { SourceIcon, sourceKey } from "./SourceIcon";
 import { Link } from "./ui/link";
@@ -53,7 +55,9 @@ function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
 const answerCache = new Map<string, { sources: AiSource[]; text: string; t: number; actions: AiActions | null; steps: Step[] }>();
 
 /** Mini-Markdown fuer KI-Antworten: **fett**, Stichpunkte "- ", Belege [n] als Nummern-Chips. */
-function Inline({ text, sources, q }: { text: string; sources: AiSource[]; q: string }) {
+function Inline({ text: raw, sources, q }: { text: string; sources: AiSource[]; q: string }) {
+  // waehrend des Schreibens: unvollstaendiges **fett** nicht als Sternchen zeigen
+  const text = (raw.match(/\*\*/g)?.length ?? 0) % 2 ? raw.replace(/\*\*(?!.*\*\*)/s, "") : raw;
   const parts = text.split(/(\*\*[^*]+\*\*|\[\d+\](?:\[\d+\])*)/g);
   return (
     <>
@@ -253,11 +257,8 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
       </div>
 
       <Steps steps={steps} running={state === "loading" || state === "searching"} />
-      {(state === "loading" || state === "searching") && (
-        <div className="space-y-2.5">
-          <div className="skeleton h-4 w-[92%]" /><div className="skeleton h-4 w-[85%]" /><div className="skeleton h-4 w-[60%]" />
-        </div>
-      )}
+      {state === "loading" && sources.length === 0 && <SearchProgress q={q} mainDone={false} mailDone={false} />}
+      {(state === "searching" || (state === "loading" && sources.length > 0)) && <AiThinking sources={sources} label={state === "searching" ? (toolLabel || "sucht zusätzlich auf LMU-Seiten") : ""} />}
       {state === "error" && (
         <div className="flex items-center justify-between gap-3 rounded-xl bg-zinc-50 px-4 py-3 text-sm text-zinc-500 dark:bg-zinc-900">
           <span>{err}</span>
@@ -266,9 +267,9 @@ export function AiAnswer({ q, ai, onCited, onActions, onPersonal, footer }: { q:
       )}
       {text && (
         <div className="relative">
-          <div ref={body} className={cn("overflow-hidden transition-[max-height]", long && !open ? "max-h-56" : "max-h-none")}>
+          <div ref={body} className={cn("stream-fade overflow-hidden transition-[max-height]", long && !open ? "max-h-56" : "max-h-none")}>
             <Rendered text={text} sources={sources} q={q} />
-            {state === "streaming" && <span className="ml-0.5 inline-block h-4 w-[3px] translate-y-0.5 animate-pulse rounded-full bg-accent-500" />}
+            {state === "streaming" && <span className="caret-glow ml-0.5 inline-block h-4 w-[3px] translate-y-0.5 animate-pulse rounded-full bg-accent-500" />}
           </div>
           {long && !open && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-white dark:from-zinc-950" />}
         </div>
