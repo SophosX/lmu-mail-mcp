@@ -672,7 +672,7 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
         req = urllib.request.Request(f"{url}{sep}key={key}", headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r:
             data = r.read(limit + 1)
-        time.sleep(0.25)
+        time.sleep(1.5 if binary else 0.25)       # Downloads gemaechlich - Google bremst sonst
         return data if binary else json.loads(data)
 
     files, folders = [], [(src["folder_id"], [])]
@@ -693,6 +693,7 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
             if not page:
                 break
     changed = errors = 0
+    throttled = 0          # Google bremst automatischen Abruf ("Sorry..."/429) -> fuer diesen Lauf aufhoeren
     for f, trail in files:
         url = f.get("webViewLink") or f"https://drive.google.com/file/d/{f['id']}/view"
         title = " › ".join(trail + [f["name"]])
@@ -702,6 +703,13 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
             db.touch(url)
             continue
         text, kind = "", "pdf"
+        if throttled >= 3:      # nicht weiter anfragen; Platzhalter ohne etag -> naechster Lauf holt nach
+            if not old:
+                db.upsert(url=url, scope="public", source=sid, title=title, text=f"Datei im Studi-Drive: {title}",
+                          kind=kind, etag="", lastmod=mod[:10])
+            else:
+                db.touch(url)
+            continue
         try:
             mt = f["mimeType"]
             size = int(f.get("size") or 0)
@@ -716,15 +724,25 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
                     text = extract_xlsx(data)
                 else:
                     text, _info = extract_document(f["name"], mt, data)
+            throttled = 0
         except Exception as ex:  # noqa: BLE001
             errors += 1
-            log_fn(f"  Fehler bei {title[:80]}: {type(ex).__name__}")
+            code = getattr(ex, "code", None)
+            if code in (403, 429):
+                throttled += 1
+                if throttled == 3:
+                    log_fn(f"{sid}: Google bremst den Abruf (HTTP {code}) - Rest beim naechsten Lauf")
+            log_fn(f"  Fehler bei {title[:80]}: {type(ex).__name__} {code or ''}")
+            if old and old["etag"]:     # alte Fassung behalten, spaeter erneut versuchen
+                db.touch(url)
+                continue
+            mod = ""                    # ohne etag -> wird beim naechsten Lauf erneut geladen
         # auch ohne Text auffindbar (Name + Ordnerpfad), z. B. Bilder/Videos
         body = (text or "").strip() or f"Datei im Studi-Drive: {title}"
         changed += db.upsert(url=url, scope="public", source=sid, title=title, text=body, kind=kind, etag=mod,
-                             lastmod=mod[:10])
+                             lastmod=(f.get("modifiedTime") or "")[:10])
         with db._lock:
-            db.db.execute("UPDATE docs SET modified=? WHERE url=?", (mod[:10] or None, url))
+            db.db.execute("UPDATE docs SET modified=? WHERE url=?", ((f.get("modifiedTime") or "")[:10] or None, url))
     removed = db.prune(sid, started - 60) if files else 0
     db.run(sid, finished=time.time(), pages=len(files), changed=changed, errors=errors,
            note=f"ok, {removed} entfernt")
