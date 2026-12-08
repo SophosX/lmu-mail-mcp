@@ -141,6 +141,7 @@ class App:
         self.calendar = kal.CalendarService(self.store, self.access, cache_minutes=cfg.calendar_cache_minutes)
         self.oc = ocm.OcService(self.store, self.access)
         self.lsf = lsfm.LsfService(self.store, self.access)
+        self.qis = lsfm.LsfService(self.store, self.access, host=lsfm.QIS_HOST, flag="qis_ok")
         self.moodle = mdl.MoodleService(self.store, cfg.moodle_url)
         self.downloads = DownloadCache(ttl=cfg.download_link_minutes * 60, max_hits=5)
         self.tg = tgm.TelegramService(self.store, cfg.public_url)
@@ -1366,6 +1367,19 @@ class App:
             program as recorded by the examination office. Read-only, via the user's LRZ VPN."""
             return await self._mwn_call("lsf_grades", SCOPE_READ, {"program": program, "report": report},
                                         lambda ctx: self.lsf.grades(ctx, program, report), lsfm.UNTRUSTED_NOTICE)
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def qis_read_page(
+            path: Annotated[str, Field(description="QIS-SOS path, e.g. '/qisserver/rds?state=user&type=0' or a link "
+                                                   "path from a previous result")] = "/qisserver/rds?state=user&type=0",
+            max_chars: Annotated[int, Field(ge=500, le=100000)] = 20000,
+            login: Annotated[bool, Field(description="Log in first (default true)")] = True,
+        ) -> Any:
+            """Read a page of the LMU student service QIS-SOS (qissos.verwaltung.uni-muenchen.de: enrolment
+            certificates, re-registration/fee status, study data) as the user via the user's LRZ VPN. Read-only:
+            no changes, payments or registrations. Reports (PDF) are returned as text."""
+            return await self._mwn_call("qis_read_page", SCOPE_READ, {"path": path[:80]},
+                                        lambda ctx: self.qis.page(ctx, path, max_chars, login), lsfm.UNTRUSTED_NOTICE)
 
         # -------------------------------------------------- Med.Moodle (nur lesend)
         @mcp.tool(annotations=RO, structured_output=False)
