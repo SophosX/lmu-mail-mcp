@@ -60,9 +60,15 @@ SECURITY RULES (important):
 * Attachments: read them with get_attachment; only if the user wants the file itself use download_attachment
   (short-lived download link).
 
-LSF (official grade overview): lsf_grades returns the examination office's Notenspiegel (achievements with percent,
-grade, passed/failed) per degree program, e.g. report 'Modul 23' or 'Leistungsuebersicht'; lsf_read_page reads other
-LSF pages. Read-only via the user's LRZ VPN.
+GRADES (in this order): 1) lsf_grades = official Notenspiegel of the examination office/Dekanat (percent, grade,
+passed/failed per achievement; reports e.g. 'Modul 23', 'Leistungsuebersicht'); 2) oc_exam_results = posted result
+lists in the OC (points per subject, searches the last 3 years, own row only; the lists also contain anonymous
+cohort values for comparison); 3) moodle_grades. Max points are often missing in current lists: look in earlier lists
+of the same exam or in the Studi-Drive (lmu_suche, e.g. 'Maximalpunkte Modul 23') and state where they come from.
+lsf_read_page reads other LSF pages (read-only; registrations are blocked). LSF/OC run via the user's LRZ VPN.
+
+BE THOROUGH: if a tool finds nothing, explore further before saying so (oc_list_my_courses with an earlier semester,
+oc_get_course -> resources -> oc_read_resource, oc_read_page, lmu_suche with other words, lmu_wissen_seite).
 
 TIMETABLE (medical students): list_calendar_events / search_calendar_events read the personal timetable from the
 LMU medical faculty's campus portal (OC). It is set up automatically on first use (can take ~15 s); times are
@@ -79,9 +85,12 @@ moodle_discussion_posts (announcements), moodle_assignments, moodle_grades, mood
 read-only web service functions.
 
 KNOWLEDGE: for any question about studying medicine at LMU (regulations, exams, PJ, Famulatur, deadlines, forms,
-contacts, course material) call lmu_suche first - it searches official websites, OC info pages, the user's Moodle
-courses and Telegram groups at once; open hits with lmu_wissen_seite (always fetched live from the source). Always
-state source and date; prefer recent documents and point out when a document looks outdated.
+contacts, course material, summaries) call lmu_suche first - it searches official websites, OC info pages, the user's
+Moodle courses (plus open courses), the Studi-Drive (student summaries and material, e.g. Modul 23 max points table)
+and Telegram groups at once; open hits with lmu_wissen_seite (fetched live from the source; Drive files come with a
+download_url). Results are ranked for currency: hits may carry 'possibly_outdated' (reason, e.g. past semester) and
+'upcoming_dates'; a top-level 'timeline' lists upcoming dates that match the question - use it first for "when"
+questions and never present past dates as upcoming. Always state source and date.
 
 ALTFRAGEN (old exam questions): altfragen_suche (filter by subject) and altfragen_faecher.
 
@@ -777,7 +786,9 @@ class App:
             raise LookupError("Diese Seite/Datei gibt es bei der Quelle nicht mehr (aus dem Index entfernt).")
         row = fresh or row
         text = row["text"] or ""
+        dl = wis.drive_download_url(row["url"])
         res = {"url": row["url"], "title": row["title"], "collection": row["source"], "type": row["kind"],
+               **({"download_url": dl} if dl else {}),
                "scope": row["scope"], "document_date": row["modified"] or None,
                "live_check": {"updated": "jetzt live geholt - Inhalt war geaendert",
                               "unchanged": "jetzt live geprueft - unveraendert",
@@ -1588,9 +1599,11 @@ class App:
         ) -> Any:
             """ONE search across everything relevant for medical students at LMU: official faculty/LMU/IMPP/
             Landespruefungsamt/Fachschaft/Studierendenwerk pages and PDFs (study regulations, PJ, Famulatur,
-            deadlines, forms), login-protected OC info pages and the user's own Moodle courses, plus their
-            allowed Telegram groups (and optionally mail). Use this FIRST for questions about studying medicine at
-            LMU. Open hits with lmu_wissen_seite(url) or the given tool."""
+            deadlines, forms), login-protected OC info pages, the user's own and open Moodle courses, the
+            Studi-Drive (student summaries/material), plus their allowed Telegram groups (and optionally mail).
+            Ranked for currency: 'timeline' = upcoming dates matching the question, hits may have
+            'possibly_outdated' / 'upcoming_dates'. Use this FIRST for questions about studying medicine at LMU.
+            Open hits with lmu_wissen_seite(url) or the given tool."""
             g, ctx, client_label = self._grant_ctx(SCOPE_READ)
             out = await self.bundle_search(g, ctx, client_label, query, set(sources or ["wissen", "telegram"]), limit)
             return {"_security_notice": ocm.UNTRUSTED_NOTICE, **out}
