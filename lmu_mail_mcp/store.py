@@ -50,6 +50,10 @@ CREATE TABLE IF NOT EXISTS user_secrets (email TEXT NOT NULL, name TEXT NOT NULL
     PRIMARY KEY (email, name));
 CREATE TABLE IF NOT EXISTS flags (email TEXT NOT NULL, name TEXT NOT NULL, ts REAL NOT NULL,
     PRIMARY KEY (email, name));
+CREATE TABLE IF NOT EXISTS ai_usage (id INTEGER PRIMARY KEY, email TEXT NOT NULL, ts REAL NOT NULL, kind TEXT,
+    model TEXT, in_tokens INTEGER, out_tokens INTEGER, cache_read INTEGER, cache_write INTEGER, cost_usd REAL,
+    cached INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ai_usage_email_ts ON ai_usage(email, ts);
 CREATE TABLE IF NOT EXISTS tg_accounts (
     email TEXT PRIMARY KEY, salt BLOB NOT NULL, enc_session BLOB, tg_user_id INTEGER, tg_name TEXT,
     linked REAL, updated REAL);
@@ -188,6 +192,7 @@ class Store:
             self._db.execute("DELETE FROM sessions WHERE email=?", (email,))
             self._db.execute("DELETE FROM profiles WHERE email=?", (email,))
             self._db.execute("DELETE FROM flags WHERE email=?", (email,))
+            self._db.execute("DELETE FROM ai_usage WHERE email=?", (email,))
             self._db.execute("DELETE FROM user_secrets WHERE email=?", (email,))
             self._db.execute("DELETE FROM user_keys WHERE email=?", (email,))
             self._db.execute("DELETE FROM tg_accounts WHERE email=?", (email,))
@@ -316,6 +321,21 @@ class Store:
     def get_flag(self, email: str, name: str) -> float | None:
         r = self._one("SELECT ts FROM flags WHERE email=? AND name=?", (email.lower(), name))
         return r["ts"] if r else None
+
+    def delete_flag(self, email: str, name: str) -> None:
+        self._x("DELETE FROM flags WHERE email=? AND name=?", (email.lower(), name))
+
+    # -- KI-Verbrauch (fuer Kontingente und spaetere Abrechnung) -------------
+    def add_ai_usage(self, email: str, *, kind: str, model: str, in_tokens: int, out_tokens: int, cache_read: int,
+                     cache_write: int, cost_usd: float, cached: bool = False) -> None:
+        self._x("INSERT INTO ai_usage (email, ts, kind, model, in_tokens, out_tokens, cache_read, cache_write, cost_usd,"
+                " cached) VALUES (?,?,?,?,?,?,?,?,?,?)", (email.lower(), time.time(), kind, model, in_tokens,
+                                                         out_tokens, cache_read, cache_write, cost_usd, int(cached)))
+
+    def ai_usage_since(self, email: str, since: float) -> dict:
+        r = self._one("SELECT COUNT(*) n, COALESCE(SUM(cost_usd),0) cost FROM ai_usage WHERE email=? AND ts>=?",
+                      (email.lower(), since))
+        return {"answers": r["n"], "cost_usd": round(r["cost"], 4)}
 
     # -- Profil (Matrikelnummer fuer gefilterte Ergebnislisten) ---------------
     def get_student_id(self, email: str) -> str | None:

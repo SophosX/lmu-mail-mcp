@@ -1,14 +1,14 @@
-import { ArrowRight, Info, Lock, Sparkles } from "lucide-react";
+import { ArrowRight, ChevronDown, Info, Lock, Mail, MessageCircle, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Header } from "../components/Header";
 import { Logo } from "../components/Logo";
-import {
-  AltfrageCard, BestPassageCard, HitCard, MailRow, SkeletonResults, TelegramCard,
-} from "../components/Results";
+import { AiAnswer } from "../components/AiAnswer";
+import { AltfrageCard, HitItem, MailItem, SkeletonResults, TelegramItem } from "../components/Results";
+import { Timeline } from "../components/Timeline";
 import { SearchBox } from "../components/SearchBox";
 import { SOURCES, SourceIcon, sourceKey, type SourceKey } from "../components/SourceIcon";
 import { Link } from "../components/ui/link";
-import { api, ApiError, type Me, type SearchResult, type SyncStatus } from "../lib/api";
+import { api, ApiError, type Me, type SearchResult, type SyncStatus, type WissenHit } from "../lib/api";
 import { navigate, useLocation } from "../lib/router";
 import { cn, queryTerms } from "../lib/utils";
 
@@ -17,7 +17,7 @@ const EXAMPLES = ["Wann muss ich mich zurückmelden?", "Anmeldung Physikum", "Fa
 
 type Filter = "alle" | SourceKey;
 
-export function SearchPage({ me, onLogout }: { me: Me; onLogout: () => void }) {
+export function SearchPage({ me, onLogout }: { me: Me; setMe?: (m: Me) => void; onLogout: () => void }) {
   const { params } = useLocation();
   const q = params.get("q") || "";
   const go = (v: string) => navigate(`/?${new URLSearchParams({ q: v })}`);
@@ -25,13 +25,12 @@ export function SearchPage({ me, onLogout }: { me: Me; onLogout: () => void }) {
   return <ResultsView me={me} onLogout={onLogout} q={q} filter={(params.get("f") || "alle") as Filter} onSearch={go} />;
 }
 
-function ModeToggle() {
+function ModeToggle({ ai }: { ai: Me["ai"] }) {
+  if (!ai.available) return null;
   return (
-    <div className="inline-flex rounded-full bg-zinc-100 p-1 text-sm dark:bg-zinc-900">
-      <span className="rounded-full bg-white px-4 py-1.5 font-medium text-zinc-900 shadow-sm dark:bg-zinc-800 dark:text-white">Suche</span>
-      <span title="Der KI-Modus kommt bald" className="flex cursor-not-allowed items-center gap-1.5 rounded-full px-4 py-1.5 text-zinc-400">
-        <Sparkles className="h-3.5 w-3.5" /> KI-Modus <span className="rounded-full bg-zinc-200 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-500 dark:bg-zinc-800">bald</span>
-      </span>
+    <div className="inline-flex items-center gap-2 rounded-full bg-zinc-100/80 px-3.5 py-1.5 text-[13px] text-zinc-500 dark:bg-zinc-900">
+      <Sparkles className="h-3.5 w-3.5 text-accent-500" />
+      {ai.enabled ? <>Mit KI-Antwort <span className="text-zinc-400">· {Math.max(0, ai.limit - ai.used_today)} heute übrig</span></> : "KI-Antworten aus (im Kontomenü einschaltbar)"}
     </div>
   );
 }
@@ -52,7 +51,7 @@ function Home({ me, onLogout, onSearch }: { me: Me; onLogout: () => void; onSear
           {first ? `Hallo ${first}! ` : ""}Was willst du übers Studium wissen?
         </p>
         <div className="mt-8 w-full"><SearchBox onSubmit={onSearch} autoFocus /></div>
-        <div className="mt-5"><ModeToggle /></div>
+        <div className="mt-5"><ModeToggle ai={me.ai} /></div>
         <div className="mt-8 flex flex-wrap justify-center gap-2">
           {EXAMPLES.map((e) => (
             <button key={e} onClick={() => onSearch(e)}
@@ -99,12 +98,15 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
   const [mail, setMail] = useState<SearchResult["mail"] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
+  const [more, setMore] = useState(false);
+  const [showOld, setShowOld] = useState(false);
+  const [cited, setCited] = useState<string[]>([]);
   const localTerms = useMemo(() => queryTerms(q), [q]);
   const terms = res?.terms?.length ? res.terms : localTerms;
 
   useEffect(() => {
     const ac = new AbortController();
-    setRes(null); setMail(null); setErr(null); setBusy(true);
+    setRes(null); setMail(null); setErr(null); setBusy(true); setMore(false); setShowOld(false); setCited([]);
     document.title = `${q} – studi.`;
     api.search(q, "wissen,telegram", ac.signal)
       .then(setRes)
@@ -115,19 +117,40 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
   }, [q]);
 
   const wissen = res?.wissen ?? [];
+  const byKey = (k: SourceKey) => wissen.filter((h) => sourceKey(h.source, h.scope) === k);
   const counts: Record<Filter, number> = {
-    alle: 0,
-    web: wissen.filter((h) => sourceKey(h.source, h.scope) === "web").length,
-    oc: wissen.filter((h) => sourceKey(h.source, h.scope) === "oc").length,
-    moodle: wissen.filter((h) => sourceKey(h.source, h.scope) === "moodle").length,
-    altfragen: res?.altfragen?.length ?? 0,
-    telegram: res?.telegram?.length ?? 0,
-    mail: mail?.length ?? 0,
+    alle: 0, web: byKey("web").length, oc: byKey("oc").length, moodle: byKey("moodle").length,
+    altfragen: res?.altfragen?.length ?? 0, telegram: res?.telegram?.length ?? 0, mail: mail?.length ?? 0,
   };
-  counts.alle = counts.web + counts.oc + counts.moodle + counts.altfragen + counts.telegram + counts.mail;
+  counts.alle = wissen.length + counts.altfragen + counts.telegram + counts.mail;
   const setFilter = (f: Filter) => navigate(`/?${new URLSearchParams(f === "alle" ? { q } : { q, f })}`, true);
-  const shown = filter === "alle" ? wissen : ["web", "oc", "moodle"].includes(filter) ? wissen.filter((h) => sourceKey(h.source, h.scope) === filter) : [];
-  const show = (k: Filter) => filter === "alle" || filter === k;
+  const list = filter === "alle" ? wissen : ["web", "oc", "moodle"].includes(filter) ? byKey(filter as SourceKey) : [];
+  const rank = (h: WissenHit) => { const i = cited.indexOf(h.url); return i < 0 ? 999 : i; };
+  const fresh = list.filter((h) => !h.possibly_outdated).map((h, i) => [h, i] as const)
+    .sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([h]) => h);   // von der KI zitierte zuerst
+  const old = list.filter((h) => h.possibly_outdated);
+  const shown = more ? fresh : fresh.slice(0, 7);
+  const live = wissen.some((h) => h.live_check);
+  const personal = (res?.telegram?.length ?? 0) + (mail?.length ?? 0) > 0;
+
+  const Personal = () => (
+    <div className="space-y-6">
+      {(mail?.length ?? 0) > 0 && (
+        <div>
+          <h3 className="mb-1.5 flex items-center gap-2 text-[13px] font-semibold text-zinc-500"><Mail className="h-3.5 w-3.5" /> In deiner Mail</h3>
+          {mail!.slice(0, filter === "mail" ? 20 : 4).map((m) => <MailItem key={`${m.folder}-${m.uid}`} m={m} q={q} />)}
+        </div>
+      )}
+      {(res?.telegram?.length ?? 0) > 0 && (
+        <div>
+          <h3 className="mb-0.5 flex items-center gap-2 text-[13px] font-semibold text-zinc-500"><MessageCircle className="h-3.5 w-3.5" /> Aus deinen Telegram-Gruppen</h3>
+          <div className="divide-y divide-zinc-100 dark:divide-zinc-900">
+            {res!.telegram!.slice(0, filter === "telegram" ? 20 : 3).map((m) => <TelegramItem key={`${m.chat_id}-${m.message_id}`} m={m} terms={terms} />)}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className="min-h-dvh">
@@ -135,92 +158,89 @@ function ResultsView({ me, onLogout, q, filter, onSearch }: { me: Me; onLogout: 
         <div className="max-w-2xl"><SearchBox initial={q} onSubmit={onSearch} size="md" busy={busy} /></div>
       </Header>
       <div className="sticky top-16 z-20 border-b border-zinc-200/70 bg-white/85 backdrop-blur-xl dark:border-zinc-800/70 dark:bg-zinc-950/80">
-        <div className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-4 py-2 sm:px-6 [scrollbar-width:none]">
+        <div className="mx-auto flex max-w-6xl gap-5 overflow-x-auto px-4 sm:px-6 [scrollbar-width:none]">
           {(["alle", "web", "oc", "moodle", "altfragen", "telegram", "mail"] as Filter[]).map((f) => {
             const n = counts[f];
             const pending = f === "mail" ? mail === null : !res;
             if (f !== "alle" && !pending && n === 0) return null;
-            const Icon = f === "alle" ? null : SOURCES[f].icon;
             return (
               <button key={f} onClick={() => setFilter(f)}
-                className={cn("flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors",
-                  filter === f ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-900" : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800")}>
-                {Icon && <Icon className="h-3.5 w-3.5" />}
+                className={cn("relative shrink-0 cursor-pointer py-3 text-sm font-medium transition-colors",
+                  filter === f ? "text-zinc-900 dark:text-white" : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200")}>
                 {f === "alle" ? "Alle" : SOURCES[f].label}
-                {!pending && n > 0 && <span className={cn("text-xs", filter === f ? "opacity-70" : "text-zinc-400")}>{n}</span>}
+                {!pending && n > 0 && f !== "alle" && <span className="ml-1.5 text-xs text-zinc-400">{n}</span>}
+                {filter === f && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-zinc-900 dark:bg-white" />}
               </button>
             );
           })}
         </div>
       </div>
 
-      <main className="mx-auto max-w-6xl px-4 pb-24 sm:px-6">
-        <div className="max-w-2xl lg:ml-[5.25rem]">
-          {err && <div className="mt-6 rounded-2xl bg-rose-50 p-4 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300">{err}</div>}
+      <main className="mx-auto grid max-w-6xl gap-12 px-4 pb-24 pt-7 sm:px-6 lg:grid-cols-[minmax(0,1fr)_290px]">
+        <div className="min-w-0 max-w-[680px]">
+          {filter === "alle" && <AiAnswer q={q} ai={me.ai} onCited={setCited} />}
+          {filter === "alle" && (res?.timeline?.length ?? 0) > 0 && <Timeline items={res!.timeline!} q={q} compact={me.ai.available && me.ai.enabled} />}
+          {err && <div className="rounded-2xl bg-rose-50 p-4 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300">{err}</div>}
           {!res && !err && <SkeletonResults />}
-          {res && (
-            <div className="pt-5">
-              {res.notes && res.notes.length > 0 && (
-                <div className="mb-4 flex gap-2.5 rounded-xl bg-zinc-50 px-4 py-3 text-[13px] leading-snug text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400">
-                  <Info className="mt-0.5 h-4 w-4 shrink-0" />
-                  <div className="space-y-1">{res.notes.filter((n) => !n.includes("altfragen_suche") && !n.includes("telegram_manage")).map((n, i) => <p key={i}>{n}</p>)}</div>
+
+          {res && list.length > 0 && (
+            <section>
+              <div className="mb-1 flex items-baseline justify-between">
+                <h2 className="text-[15px] font-semibold">{filter === "alle" ? "Quellen" : SOURCES[filter as SourceKey].label}</h2>
+                {live && <span className="text-xs text-zinc-400">Webseiten gerade live geprüft</span>}
+              </div>
+              <div>{shown.map((h) => <HitItem key={h.url} h={h} terms={terms} q={q} cited={cited.includes(h.url) ? cited.indexOf(h.url) + 1 : undefined} />)}</div>
+              {fresh.length > shown.length && (
+                <button onClick={() => setMore(true)} className="mt-1 cursor-pointer rounded-xl px-3 py-2 text-sm font-medium text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-900 dark:hover:text-zinc-200">
+                  {fresh.length - shown.length} weitere Treffer
+                </button>
+              )}
+              {old.length > 0 && (
+                <div className="mt-4 border-t border-zinc-100 pt-3 dark:border-zinc-900">
+                  <button onClick={() => setShowOld(!showOld)} className="flex cursor-pointer items-center gap-1.5 text-sm font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200">
+                    <ChevronDown className={cn("h-4 w-4 transition", showOld && "rotate-180")} />
+                    Ältere Treffer ({old.length}) <span className="font-normal text-zinc-400">– betreffen vergangene Semester oder Termine</span>
+                  </button>
+                  {showOld && <div className="mt-1 opacity-80">{old.map((h) => <HitItem key={h.url} h={h} terms={terms} q={q} />)}</div>}
                 </div>
               )}
-              {filter === "alle" && res.best_passage && <BestPassageCard p={res.best_passage} terms={terms} q={q} />}
+            </section>
+          )}
 
-              {shown.length > 0 && (
-                <div className="divide-y divide-zinc-100 dark:divide-zinc-900">
-                  {shown.slice(0, filter === "alle" ? 5 : 25).map((h) => <HitCard key={h.url} h={h} terms={terms} q={q} />)}
-                </div>
-              )}
+          {(filter === "alle" || filter === "altfragen") && (res?.altfragen?.length ?? 0) > 0 && (
+            <section className="mt-9">
+              <h2 className="mb-3 flex items-center gap-2 text-[15px] font-semibold"><SourceIcon k="altfragen" size="sm" /> Passende Altfragen</h2>
+              <div className="space-y-2.5">{res!.altfragen!.map((a) => <AltfrageCard key={a.id} a={a} terms={terms} />)}</div>
+            </section>
+          )}
 
-              {show("altfragen") && (res.altfragen?.length ?? 0) > 0 && (
-                <Section title="Altfragen" k="altfragen" hint="aus deinem docsdocs-Export">
-                  <div className="space-y-3">{res.altfragen!.map((a) => <AltfrageCard key={a.id} a={a} terms={terms} />)}</div>
-                </Section>
-              )}
+          {personal && <section className={cn("mt-10 border-t border-zinc-100 pt-6 dark:border-zinc-900", filter === "alle" && "lg:hidden")}><Personal /></section>}
 
-              {show("telegram") && (res.telegram?.length ?? 0) > 0 && (
-                <Section title="Aus deinen Telegram-Gruppen" k="telegram" hint={<span className="flex items-center gap-1"><Lock className="h-3 w-3" />nur für dich</span>}>
-                  <div className="grid gap-3 sm:grid-cols-2">{res.telegram!.slice(0, filter === "alle" ? 4 : 20).map((m) => <TelegramCard key={`${m.chat_id}-${m.message_id}`} m={m} terms={terms} />)}</div>
-                </Section>
-              )}
-
-              {filter === "alle" && shown.length > 5 && (
-                <div className="divide-y divide-zinc-100 dark:divide-zinc-900">
-                  {shown.slice(5).map((h) => <HitCard key={h.url} h={h} terms={terms} q={q} />)}
-                </div>
-              )}
-
-              {show("mail") && (mail?.length ?? 0) > 0 && (
-                <Section title="In deiner Mail" k="mail" hint={<span className="flex items-center gap-1"><Lock className="h-3 w-3" />nur für dich</span>}>
-                  <div className="-mx-3">{mail!.map((m) => <MailRow key={`${m.folder}-${m.uid}`} m={m} q={q} />)}</div>
-                </Section>
-              )}
-              {filter === "alle" && mail === null && <div className="mt-8 flex items-center gap-2 text-sm text-zinc-400"><span className="skeleton h-4 w-4 rounded-full" /> Mail wird durchsucht …</div>}
-
-              {counts.alle === 0 && mail !== null && (
-                <div className="py-16 text-center">
-                  <p className="text-lg font-medium">Nichts gefunden für „{q}“</p>
-                  <p className="mt-2 text-sm text-zinc-500">Versuch andere Wörter oder eine kürzere Frage – z. B. nur das wichtigste Stichwort.</p>
-                </div>
-              )}
+          {res && counts.alle === 0 && mail !== null && (
+            <div className="py-16 text-center">
+              <p className="text-lg font-medium">Nichts gefunden für „{q}“</p>
+              <p className="mt-2 text-sm text-zinc-500">Versuch andere Wörter oder nur das wichtigste Stichwort.</p>
             </div>
           )}
+          {res?.notes && res.notes.filter((n) => !n.includes("altfragen_suche") && !n.includes("telegram_manage")).length > 0 && (
+            <p className="mt-8 flex gap-2 text-xs text-zinc-400"><Info className="mt-px h-3.5 w-3.5 shrink-0" />
+              {res.notes.filter((n) => !n.includes("altfragen_suche") && !n.includes("telegram_manage")).join(" ")}</p>
+          )}
         </div>
+
+        {filter === "alle" && (
+          <aside className="hidden lg:block">
+            <div className="sticky top-36 space-y-6">
+              {personal ? (
+                <div className="rounded-2xl border border-zinc-200/80 p-4 dark:border-zinc-800">
+                  <div className="mb-3 flex items-center gap-1.5 text-xs font-medium text-zinc-400"><Lock className="h-3 w-3" /> Nur für dich sichtbar</div>
+                  <Personal />
+                </div>
+              ) : mail === null ? <div className="skeleton h-28 rounded-2xl" /> : null}
+            </div>
+          </aside>
+        )}
       </main>
     </div>
-  );
-}
-
-function Section({ title, k, hint, children }: { title: string; k: SourceKey; hint?: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <section className="mt-6 border-t border-zinc-100 pt-6 dark:border-zinc-900">
-      <h2 className="mb-3.5 flex items-center gap-2.5 text-[15px] font-semibold">
-        <SourceIcon k={k} size="sm" /> {title}
-        {hint && <span className="ml-auto text-xs font-normal text-zinc-400">{hint}</span>}
-      </h2>
-      {children}
-    </section>
   );
 }

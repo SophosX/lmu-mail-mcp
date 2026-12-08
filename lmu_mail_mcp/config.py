@@ -124,6 +124,11 @@ class Config:
     download_link_minutes: int = 30
     download_max_mb: int = 60
     download_inline_max_mb: int = 8
+    # KI-Antworten (Web, Claude-API; Schluessel in /etc/lmu-mail-mcp/anthropic.json)
+    enable_ai: bool = True
+    ai_model: str = "claude-opus-5-5"
+    ai_effort: str = "low"           # Uebersicht soll schnell kommen
+    ai_daily_limit: int = 40         # Antworten pro Person und Tag (Cache-Treffer zaehlen nicht)
     limits: Limits = field(default_factory=Limits)
 
     @property

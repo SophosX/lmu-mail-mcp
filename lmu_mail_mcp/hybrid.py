@@ -59,14 +59,21 @@ def passage(chunk: str, query: str, n: int = 700) -> str:
     return ("… " if s else "") + body[s:e].strip() + (" …" if e < len(body) else "")
 
 
+VEC_REL = 0.035   # reine Vektor-Treffer nur, wenn hoechstens so viel schlechter als der beste (sonst Rauschen)
+
+
 def hybrid_search(db, query: str, scopes: list[str], *, limit: int = 8, source: str | None = None,
                   w_fts: float = 1.0, w_vec: float = 1.2, w_fts_or: float = 0.4,
-                  passages: dict | None = None) -> list[dict]:
+                  passages: dict | None = None, vec_rel: float | None = None) -> list[dict]:
     """passages (optional): wird mit url -> (bester Vektor-Abschnitt, Aehnlichkeit) gefuellt."""
-    fts = db.search(query, scopes, source=source, limit=20)
-    vec = vector_search(query, scopes, 20)
+    vec_rel = VEC_REL if vec_rel is None else vec_rel
+    k = max(20, limit)          # groesserer Kandidatenpool, wenn danach noch nach Aktualitaet sortiert wird
+    fts = db.search(query, scopes, source=source, limit=k)
+    vec = vector_search(query, scopes, k)
     if not vec:
         return fts[:limit]
+    fts_urls = {h["url"] for h in fts}
+    top = vec[0]["score"]
     score: dict[str, float] = {}
     rows: dict[str, dict] = {}
     for rank, h in enumerate(fts):
@@ -80,6 +87,8 @@ def hybrid_search(db, query: str, scopes: list[str], *, limit: int = 8, source: 
         if not row or (source and row["source"] != source):
             continue
         url = row["url"]
+        if url not in fts_urls and v["score"] < top - vec_rel:
+            continue
         if passages is not None and url not in passages:
             passages[url] = (v["chunk"], v["score"])
         score[url] = score.get(url, 0) + w_vec / (RRF_K + rank + 1)
@@ -90,3 +99,4 @@ def hybrid_search(db, query: str, scopes: list[str], *, limit: int = 8, source: 
     for r in out:
         r["score"] = round(score[r["url"]], 5)
     return out
+

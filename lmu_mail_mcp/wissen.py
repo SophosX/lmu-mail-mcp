@@ -55,6 +55,8 @@ CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
 CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
   INSERT INTO docs_fts(docs_fts, rowid, title, text) VALUES ('delete', old.id, old.title, old.text);
   INSERT INTO docs_fts(rowid, title, text) VALUES (new.id, new.title, new.text); END;
+CREATE TABLE IF NOT EXISTS ki_signals (terms TEXT NOT NULL, url TEXT NOT NULL, shown INTEGER NOT NULL DEFAULT 0,
+    cited INTEGER NOT NULL DEFAULT 0, updated REAL, PRIMARY KEY (terms, url));
 CREATE TABLE IF NOT EXISTS moodle_courses (cid INTEGER PRIMARY KEY, name TEXT, open INTEGER NOT NULL DEFAULT 0,
     method TEXT, checked REAL);
 CREATE TABLE IF NOT EXISTS shares (scope TEXT NOT NULL, email TEXT NOT NULL, added REAL, PRIMARY KEY (scope, email));
@@ -125,6 +127,35 @@ class WissenDB:
             self.db.execute("INSERT OR IGNORE INTO runs (source) VALUES (?)", (source,))
             cols = ", ".join(f"{k}=?" for k in kw)
             self.db.execute(f"UPDATE runs SET {cols} WHERE source=?", (*kw.values(), source))
+
+    # -- Lernsignale: welche Quellen hat die KI fuer welche Begriffe tatsaechlich zitiert (anonym, ohne Person) --
+    def record_signals(self, terms: str, shown: list[str], cited: list[str]) -> None:
+        if not terms:
+            return
+        now = time.time()
+        with self._lock:
+            for u in dict.fromkeys(shown):
+                self.db.execute("INSERT INTO ki_signals (terms, url, shown, cited, updated) VALUES (?,?,1,?,?) "
+                                "ON CONFLICT(terms, url) DO UPDATE SET shown=shown+1, cited=cited+excluded.cited, "
+                                "updated=excluded.updated", (terms, u, 1 if u in cited else 0, now))
+
+    def signals_for(self, terms: str) -> dict[str, tuple[int, int]]:
+        """url -> (gezeigt, zitiert), zusammengefasst ueber Anfragen mit aehnlichen Begriffen (Jaccard >= 0.5)."""
+        want = set(terms.split("|")) - {""}
+        if not want:
+            return {}
+        like = " OR ".join("terms LIKE ?" for _ in want)
+        with self._lock:
+            rows = self.db.execute(f"SELECT terms, url, shown, cited FROM ki_signals WHERE {like}",
+                                   [f"%{t}%" for t in want]).fetchall()
+        out: dict[str, list[int]] = {}
+        for r in rows:
+            have = set(r["terms"].split("|"))
+            if len(want & have) / len(want | have) >= 0.5:
+                agg = out.setdefault(r["url"], [0, 0])
+                agg[0] += r["shown"]
+                agg[1] += r["cited"]
+        return {u: (a[0], a[1]) for u, a in out.items()}
 
     def set_course(self, cid: int, name: str, open_: bool, method: str) -> None:
         with self._lock:
@@ -263,7 +294,8 @@ SYNONYMS = [
     (("urlaubssem", "beurlaub", "freisemester"), ["beurlaub*", "urlaubssemester*", "freisemester*"]),
     (("scheine", "schein", "leistungsnachweis"), ["leistungsnachweis*", "schein*", "bescheinigung*"]),
     (("fehltag", "fehlzeit"), ["fehltag*", "fehlzeit*"]),
-    (("anmeld", "melden"), ["anmeld*", "antrag*", "zulassung*", "meldefrist*"]),
+    (("anmeld", "melden"), ["anmeld*", "antrag*", "zulassung*", "meldefrist*", "bewerb*", "buchung*"]),
+    (("bewerb",), ["bewerb*", "anmeld*", "buchung*"]),
     (("anerkann", "anerkenn", "anrechn"), ["anerkenn*", "anerkannt*", "anrechn*"]),
     (("ansprechp", "kontakt", "zustaendig", "zuständig"), ["ansprechp*", "kontakt*", "zustaendig*", "zuständig*"]),
     (("ausland",), ["ausland*", "erasmus", "exchange", "lmuexchange"]),
@@ -343,6 +375,9 @@ def extract_html(url: str, page: str) -> tuple[str, str, list[str]]:
             body = m.group(0)
             break
     body = re.sub(r"<(script|style|nav|header|footer|noscript|form|svg)\b.*?</\1>", " ", body, flags=re.S | re.I)
+    # Tabellenzellen trennen (sonst klebt "Sommersemester 2027" an "12. April 2027" -> Termine unlesbar)
+    body = re.sub(r"</t([dh])>", r" | </t\1>", body, flags=re.I)
+    body = re.sub(r"</tr>", "\n</tr>", body, flags=re.I)
     text = html_to_text(body)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     try:   # trafilatura erkennt den Haupttext meist sauberer (ohne Menues/Footer), sonst eigene Extraktion
@@ -699,9 +734,15 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
         for fo in moodle.call(ctx, "mod_forum_get_forums_by_courses", courseids=[cid])[:5]:
             d = moodle.call(ctx, "mod_forum_get_forum_discussions", forumid=fo["id"], sortorder=1, page=0, perpage=50)
             for x in d.get("discussions", []):
-                changed += db.upsert(url=f"{base}/mod/forum/discuss.php?d={x.get('discussion')}", scope=sid,
+                durl = f"{base}/mod/forum/discuss.php?d={x.get('discussion')}"
+                changed += db.upsert(url=durl, scope=sid,
                                      source=sid, title=f"{cname} › {fo.get('name')} › {x.get('subject') or x.get('name')}",
                                      text=_clean_html(x.get("message"), 20000), kind="forum")
+                ts = x.get("timemodified") or x.get("modified") or x.get("created")
+                if ts:   # Datum der Ankuendigung -> Aktualitaet in der Rangfolge + Anzeige
+                    with db._lock:
+                        db.db.execute("UPDATE docs SET modified=? WHERE url=?",
+                                      (time.strftime("%Y-%m-%d", time.localtime(ts)), durl))
     except Exception:
         pass
     removed = db.prune(sid, started - 60) if prune else 0

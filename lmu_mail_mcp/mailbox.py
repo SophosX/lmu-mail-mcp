@@ -591,6 +591,16 @@ def read_message(client, folder: str, uid: int, mark_as_read: bool, max_chars: i
     }
 
 
+def attachment_raw(client, folder: str, uid: int, index: int) -> tuple[str, str, bytes]:
+    """Anhang unveraendert -> (Dateiname, Content-Type, Bytes) - fuer Downloads in der Web-Oberflaeche."""
+    msg, _ = _fetch_message(client, folder, uid)
+    parts = _attachment_parts(msg)
+    if index < 0 or index >= len(parts):
+        raise MailError(f"Anhang {index} existiert nicht.")
+    part = parts[index]
+    return part.get_filename() or f"anhang-{index}", part.get_content_type(), _part_bytes(part)
+
+
 def get_attachment(client, folder: str, uid: int, index: int, max_chars: int, max_binary_mb: float) -> dict:
     msg, _ = _fetch_message(client, folder, uid)
     parts = _attachment_parts(msg)

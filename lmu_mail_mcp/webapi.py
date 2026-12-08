@@ -17,7 +17,7 @@ from typing import Any
 
 import anyio
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from . import crypto, userkeys
 from . import kalender as kal
@@ -36,6 +36,21 @@ class ApiError(Exception):
         super().__init__(msg)
         self.status = status
         self.msg = msg
+
+
+def _day_start() -> float:
+    now = dt.datetime.now(kal.TZ)
+    return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def _disposition(name: str) -> str:
+    import urllib.parse
+    ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)[:150] or "datei"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{urllib.parse.quote(name[:200])}"
+
+
+def _sse(event: str, data) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
 
 
 def _fmt_ts(ts: float | None) -> str | None:
@@ -97,6 +112,11 @@ class WebApi:
             ("/api/web/search", ["GET"], self._wrap(self.search)),
             ("/api/web/doc", ["GET"], self._wrap(self.doc)),
             ("/api/web/mail", ["GET"], self._wrap(self.mail)),
+            ("/api/web/mail/attachment", ["GET"], self._wrap(self.mail_attachment)),
+            ("/api/web/file", ["GET"], self._wrap(self.file)),
+            ("/api/web/answer", ["GET"], self._wrap(self.answer)),
+            ("/api/web/ai/consent", ["POST"], self._wrap(self.ai_consent)),
+            ("/api/web/ai/settings", ["POST"], self._wrap(self.ai_consent)),
             ("/api/web/sync", ["GET"], self._wrap(self.sync)),
             ("/api/web/sync/refresh", ["POST"], self._wrap(self.refresh)),
             ("/api/web/telegram/link", ["POST"], self._wrap(self.telegram_link)),
@@ -139,7 +159,14 @@ class WebApi:
     async def me(self, request: Request) -> Response:
         g, ctx = self._session(request)
         name = (g.sender_name or g.email.split("@")[0].split(".")[-1]).strip()
-        return self._json({"email": g.email, "name": name, "oc_access": bool(self.store.get_flag(g.email, "oc_ok"))})
+        return self._json({"email": g.email, "name": name, "oc_access": bool(self.store.get_flag(g.email, "oc_ok")),
+                           "ai": self._ai_status(g.email)})
+
+    def _ai_status(self, email: str) -> dict:
+        used = self.store.ai_usage_since(email, _day_start())
+        enabled = not self.store.get_flag(email, "ai_off")
+        return {"available": self.app.ki.available(), "enabled": enabled, "consent": enabled,
+                "used_today": used["answers"], "limit": self.cfg.ai_daily_limit}
 
     # ------------------------------------------------------------------ Suche
     async def search(self, request: Request) -> Response:
@@ -155,6 +182,15 @@ class WebApi:
         from .wissen import query_groups
         out["terms"] = sorted({re.sub(r'["*]', "", a).strip() for grp in query_groups(q) for a in grp} - {""},
                               key=len, reverse=True)[:24]
+        from .ranking import nice_title
+        for h in out.get("wissen", []):
+            h["display_title"] = nice_title(h["title"], h.get("type", ""))
+            sc, url = h.get("scope", ""), h["url"]
+            # Moodle-Dateien im Browser: ohne /webservice (das braucht ein Token) -> normale Moodle-Anmeldung
+            h["open_url"] = url.replace("/webservice/pluginfile.php", "/pluginfile.php") if sc.startswith("moodle:") \
+                else url
+            h["downloadable"] = h.get("type") == "pdf" or "pluginfile.php" in url or re.search(
+                r"\.(pdf|docx?|pptx?|xlsx?|zip)(\?|$)", url, re.I) is not None
         if any(h.get("scope", "").startswith("moodle:") for h in out.get("wissen", [])):
             try:   # "aus deinem Kurs" vs. "geteilt (offener Kurs)"
                 own = {f"moodle:{c['course_id']}" for c in
@@ -196,6 +232,129 @@ class WebApi:
         self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="web_mail",
                          detail={"folder": folder, "uid": uid})
         return self._json(msg)
+
+    async def mail_attachment(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        folder = request.query_params.get("folder") or "INBOX"
+        try:
+            uid, idx = int(request.query_params.get("uid") or ""), int(request.query_params.get("index") or "")
+        except ValueError:
+            raise ApiError(400, "Ungueltige Anfrage.")
+        from . import mailbox as mb
+        acct = self.app._acct_for(g, ctx)
+        try:
+            name, ctype, data = await anyio.to_thread.run_sync(lambda: self.app._imap(
+                acct, lambda c: mb.attachment_raw(c, folder, uid, idx)))
+        except Exception as ex:  # noqa: BLE001
+            raise ApiError(404, f"Anhang nicht verfuegbar ({str(ex)[:80]}).")
+        self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="web_mail_attachment",
+                         detail={"folder": folder, "uid": uid, "index": idx})
+        return Response(data, media_type=ctype or "application/octet-stream",
+                        headers={"Content-Disposition": _disposition(name), "Cache-Control": "private, no-store",
+                                 "X-Content-Type-Options": "nosniff"})
+
+    async def file(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        url = request.query_params.get("url") or ""
+        try:
+            res = await anyio.to_thread.run_sync(lambda: self.app.file_for(ctx, url))
+        except LookupError as ex:
+            raise ApiError(404, str(ex))
+        except PermissionError as ex:
+            raise ApiError(403, str(ex))
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Download %s: %s", url[:80], type(ex).__name__)
+            raise ApiError(502, "Die Datei konnte gerade nicht geladen werden. Bitte spaeter erneut versuchen.")
+        self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="web_file", detail={"url": url[:100]})
+        if isinstance(res, str):
+            return RedirectResponse(res, status_code=302)
+        name, ctype, data = res
+        return Response(data, media_type=ctype or "application/octet-stream",
+                        headers={"Content-Disposition": _disposition(name), "Cache-Control": "private, no-store",
+                                 "X-Content-Type-Options": "nosniff"})
+
+    # ------------------------------------------------------------------ KI-Antwort
+    async def ai_consent(self, request: Request) -> Response:
+        g, _ctx = self._session(request)
+        body = await request.json()
+        on = bool(body.get("enabled", body.get("accept")))
+        if on:
+            self.store.delete_flag(g.email, "ai_off")
+        else:
+            self.store.set_flag(g.email, "ai_off")
+        self.store.audit(email=g.email, grant_id=g.id, client="Web (studi)", action="ai_settings",
+                         detail={"enabled": on})
+        return self._json({"ok": True, "ai": self._ai_status(g.email)})
+
+    async def answer(self, request: Request) -> Response:
+        g, ctx = self._session(request)
+        q = (request.query_params.get("q") or "").strip()[:300]
+        if len(q) < 2:
+            raise ApiError(400, "Bitte eine Frage eingeben.")
+        ki = self.app.ki
+        if not ki.available():
+            raise ApiError(503, "KI-Antworten sind noch nicht eingerichtet.")
+        if self.store.get_flag(g.email, "ai_off"):
+            raise ApiError(409, "KI-Antworten sind ausgeschaltet.")
+        today = dt.datetime.now(kal.TZ).date()
+        sources, timeline = await anyio.to_thread.run_sync(lambda: self.app.answer_sources(ctx, q))
+        from . import ki as kim
+        key = ki.cache_key(q, sources, today)
+        email, gid = g.email, g.id
+
+        async def events():
+            yield _sse("sources", [{"n": i, "title": s["title"], "url": s["url"], "source": s["source"],
+                                    "scope": s["scope"], "outdated": s["outdated"]} for i, s in enumerate(sources, 1)])
+            if not sources:
+                yield _sse("done", {"empty": True})
+                return
+            hit = ki.cached(key)
+            if hit:
+                yield _sse("delta", {"text": hit})
+                self.store.add_ai_usage(email, kind="answer", model=self.cfg.ai_model, in_tokens=0, out_tokens=0,
+                                        cache_read=0, cache_write=0, cost_usd=0.0, cached=True)
+                yield _sse("done", {"cached": True})
+                return
+            if self.store.ai_usage_since(email, _day_start())["answers"] >= self.cfg.ai_daily_limit:
+                yield _sse("fail", {"error": f"Tageskontingent von {self.cfg.ai_daily_limit} KI-Antworten erreicht "
+                                              f"- die normale Suche funktioniert weiter."})
+                return
+            prompt = kim.build_prompt(q, sources, timeline, today)
+            text = []
+            try:
+                async for ev in ki.stream(prompt):
+                    if ev["type"] == "delta":
+                        text.append(ev["text"])
+                        yield _sse("delta", {"text": ev["text"]})
+                    else:
+                        u = ev["usage"]
+                        self.store.add_ai_usage(email, kind="answer", model=self.cfg.ai_model, in_tokens=u["in"],
+                                                out_tokens=u["out"], cache_read=u["cache_read"],
+                                                cache_write=u["cache_write"], cost_usd=ev["cost_usd"])
+                        if ev["stop_reason"] == "refusal":
+                            yield _sse("fail", {"error": "Darauf kann die KI hier nicht antworten."})
+                            return
+                        full = "".join(text).strip()
+                        if full:
+                            ki.remember(key, full)
+                            # Lernsignal (anonym): welche der gezeigten Quellen hat die KI wirklich zitiert?
+                            nums = {int(n) for n in re.findall(r"\[(\d+)\]", full)}
+                            cited = [s["url"] for i, s in enumerate(sources, 1) if i in nums]
+                            try:
+                                from .ranking import term_key
+                                self.app.wissen.record_signals(term_key(q), [s["url"] for s in sources], cited)
+                            except Exception:  # noqa: BLE001
+                                log.warning("Lernsignal nicht gespeichert")
+                        yield _sse("done", {"cached": False})
+            except Exception as ex:  # noqa: BLE001
+                log.warning("KI-Antwort fehlgeschlagen: %s", type(ex).__name__)
+                yield _sse("fail", {"error": "Die KI-Antwort ist gerade nicht verfuegbar. Die Treffer unten gelten "
+                                              "trotzdem."})
+            self.store.audit(email=email, grant_id=gid, client="Web (studi)", action="ai_answer",
+                             detail={"query_len": len(q), "sources": len(sources)})
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     # ------------------------------------------------------------------ Sync-Uebersicht
     def _sync_status(self, g, ctx: GrantCtx) -> dict:

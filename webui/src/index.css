@@ -35,6 +35,7 @@
   }
   ::selection { @apply bg-accent-200 text-accent-900; }
   mark { @apply rounded-[3px] bg-amber-100 px-0.5 text-inherit dark:bg-amber-400/25; }
+  .hl-strong mark { @apply bg-transparent px-0 font-semibold text-zinc-800 dark:text-zinc-100; }
   :focus-visible { @apply outline-2 outline-offset-2 outline-accent-500; }
 }
 

@@ -1,4 +1,4 @@
-import { ArrowLeft, Lock, Paperclip } from "lucide-react";
+import { ArrowLeft, Download, Lock } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Header } from "../components/Header";
 import { Highlight } from "../components/Highlight";
@@ -36,9 +36,10 @@ export function MailPage({ me, onLogout }: { me: Me; onLogout: () => void }) {
             {m.attachments?.length > 0 && (
               <div className="mt-4 flex flex-wrap gap-2">
                 {m.attachments.map((a, i) => (
-                  <span key={i} className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 px-2.5 py-1 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                    <Paperclip className="h-3 w-3" />{a.filename}
-                  </span>
+                  <a key={i} href={api.attachmentUrl(m.folder || folder, m.uid || uid, i)} title="Herunterladen"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900">
+                    <Download className="h-3.5 w-3.5" />{a.filename}{a.size_kb ? <span className="text-zinc-400">{Math.round(a.size_kb)} KB</span> : null}
+                  </a>
                 ))}
               </div>
             )}

@@ -17,8 +17,10 @@ export default function App() {
   useEffect(() => {
     loadMe();
     const out = () => setMe(null);
+    const ai = (e: Event) => setMe((m) => (m ? { ...m, ai: (e as CustomEvent).detail } : m));
     window.addEventListener("studi:logout", out);
-    return () => window.removeEventListener("studi:logout", out);
+    window.addEventListener("studi:ai", ai);
+    return () => { window.removeEventListener("studi:logout", out); window.removeEventListener("studi:ai", ai); };
   }, [loadMe]);
 
   const logout = async () => {
@@ -31,10 +33,11 @@ export default function App() {
     return <div className="flex min-h-dvh items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-zinc-300" /></div>;
   if (me === null) return <Login onLogin={loadMe} />;
   const props = { me, onLogout: logout };
+  const setMeSafe = (m: Me) => setMe(m);
   switch (path) {
     case "/dokument": return <DocumentPage {...props} />;
     case "/mail": return <MailPage {...props} />;
     case "/quellen": return <SourcesPage {...props} />;
-    default: return <SearchPage {...props} />;
+    default: return <SearchPage {...props} setMe={setMeSafe} />;
   }
 }

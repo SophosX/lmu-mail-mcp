@@ -19,5 +19,5 @@ ev.CASES = [
     ("Wie behandelt man eine akute Herzinsuffizienz?", ["Kardio ›", "AINS ›", "Herzinsuffizienz", "Pharmakologie"]),
 ]
 if __name__ == "__main__":
-    for mode in ("fts", "hybrid"):
+    for mode in (sys.argv[1:] or ["fts", "hybrid"]):
         print(f"===== {mode} ====="); ev.run(mode, "fesl.al@campus.lmu.de"); print()

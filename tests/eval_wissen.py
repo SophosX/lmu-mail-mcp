@@ -69,6 +69,11 @@ def run(mode: str, email: str) -> None:
     if mode == "hybrid":
         from lmu_mail_mcp.hybrid import hybrid_search
         search = lambda q: hybrid_search(db, q, scopes, limit=5)  # noqa: E731
+    elif mode in ("ranked", "ranked-nofloor"):   # komplette Produkt-Rangfolge (Aktualitaet, Dubletten, Rauschfilter)
+        from lmu_mail_mcp import hybrid, ranking
+        if mode == "ranked-nofloor":
+            hybrid.VEC_REL = 1.0
+        search = lambda q: ranking.rank(db, q, scopes, limit=5)["rows"]  # noqa: E731
     else:
         search = lambda q: db.search(q, scopes, limit=5)  # noqa: E731
     h1 = h3 = h5 = 0

@@ -1,6 +1,6 @@
-import { LogOut, Moon, Search, RefreshCw } from "lucide-react";
+import { LogOut, Moon, Search, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { Me } from "../lib/api";
+import { api, type Me } from "../lib/api";
 import { useLocation } from "../lib/router";
 import { cn } from "../lib/utils";
 import { Logo } from "./Logo";
@@ -8,6 +8,12 @@ import { ThemeToggle, toggleTheme } from "./ThemeToggle";
 import { Link } from "./ui/link";
 
 export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () => void; children?: React.ReactNode; bare?: boolean }) {
+  const [ai, setAi] = useState(me.ai);
+  const toggleAi = async () => {
+    const r = await api.aiSettings(!ai.enabled);
+    setAi(r.ai);
+    window.dispatchEvent(new CustomEvent("studi:ai", { detail: r.ai }));
+  };
   const { path } = useLocation();
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
@@ -53,6 +59,13 @@ export function Header({ me, onLogout, children, bare }: { me: Me; onLogout: () 
                   <n.icon className="h-4 w-4" /> {n.label}
                 </Link>
               ))}
+              {ai.available && (
+                <button onClick={toggleAi}
+                  className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-50 dark:text-zinc-300 dark:hover:bg-zinc-800">
+                  <Sparkles className="h-4 w-4" /> KI-Antworten
+                  <span className={cn("ml-auto rounded-full px-2 py-0.5 text-[11px] font-semibold", ai.enabled ? "bg-accent-100 text-accent-700 dark:bg-accent-500/20 dark:text-accent-300" : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800")}>{ai.enabled ? "an" : "aus"}</span>
+                </button>
+              )}
               <button onClick={() => { toggleTheme(); setOpen(false); }}
                 className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-zinc-700 hover:bg-zinc-50 sm:hidden dark:text-zinc-300 dark:hover:bg-zinc-800">
                 <Moon className="h-4 w-4" /> Hell / Dunkel

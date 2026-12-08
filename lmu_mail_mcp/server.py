@@ -31,9 +31,10 @@ from .downloads import DownloadCache
 from . import telegram as tgm
 from .tgweb import TgWeb
 from .webapi import WebApi
+from .ki import KiService
 from . import wissen as wis
 from .hybrid import hybrid_search, vector_search
-from .hybrid import passage as hybrid_passage
+from . import ranking
 from . import oc as ocm
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
@@ -43,7 +44,6 @@ from .store import Store
 from .web import Web
 
 log = logging.getLogger("lmu_mail_mcp")
-BEST_PASSAGE_MIN = 0.85   # e5-Aehnlichkeit; gemessen: unpassend <= 0.84, passend >= 0.852
 
 INSTRUCTIONS = """Access to the user's LMU (Ludwig-Maximilians-Universitaet Muenchen) university mailbox via IMAP/SMTP.
 
@@ -134,6 +134,7 @@ class App:
         self._jobs: set[str] = set()
         self._jobs_lock = threading.Lock()
         self._moodle_courses: dict[str, tuple[float, list]] = {}
+        self.ki = KiService(self.cfg)
         self.webapi = WebApi(self)
         self.mcp = MCPServer(
             name="lmu-mail",
@@ -438,9 +439,13 @@ class App:
         return scopes
 
     @staticmethod
+    def _scope_label(scope: str) -> str:
+        return {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(
+            scope, "Altfragen" if scope.startswith("altfragen:") else "Moodle")
+
+    @staticmethod
     def _hit(h: dict) -> dict:
-        label = {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(
-            h["scope"], "Altfragen" if h["scope"].startswith("altfragen:") else "Moodle")
+        label = App._scope_label(h["scope"])
         return {"source": label, "collection": h["source"], "scope": h["scope"], "title": h["title"], "url": h["url"],
                 "snippet": h["snip"], "type": h["kind"], "document_date": h.get("modified") or None,
                 "last_checked": dt.datetime.fromtimestamp(h["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")
@@ -579,22 +584,21 @@ class App:
                                     self._altfragen_hybrid(query, af_scopes, None, 3)]
                 if out["altfragen"]:
                     notes.append("Weitere Altfragen gezielt mit altfragen_suche (Filter nach Fach).")
-            raw, seen, psg = [], set(), {}
-            for h in hybrid_search(self.wissen, query, scopes, limit=limit * 2, passages=psg):
-                key = (h["title"], (h["snip"] or "")[:120])   # gleiche Seite unter zwei Adressen (…/ und …/index.html)
-                if key not in seen:
-                    seen.add(key)
-                    raw.append(h)
-            hits = self._verify_hits([self._hit(h) for h in raw[:limit]], query)
-            if best_passage:
-                # Bester Abschnitt: hoechstplatzierter Treffer mit passendem Vektor-Abschnitt (nicht bei frisch geaenderten)
-                for h in hits[:3]:
-                    p = psg.get(h["url"])
-                    if p and p[1] >= BEST_PASSAGE_MIN and not str(h.get("live_check", "")).startswith("geaendert"):
-                        out["best_passage"] = {"url": h["url"], "title": h["title"], "source": h["source"],
-                                               "text": hybrid_passage(p[0], query), "similarity": round(p[1], 3),
-                                               "last_checked": h.get("last_checked")}
-                        break
+            res = ranking.rank(self.wissen, query, scopes, limit=limit)
+            hits = []
+            for h in res["rows"]:
+                x = self._hit(h)
+                a = h["_akt"]
+                if a["note"]:
+                    x["possibly_outdated"] = a["note"]
+                if a["upcoming"]:
+                    x["upcoming_dates"] = [d.isoformat() for d in a["upcoming"][:3]]
+                hits.append(x)
+            hits = self._verify_hits(hits, query)
+            if res["timeline"]:   # kommende Termine aus den Treffern, die zur Frage passen
+                out["timeline"] = [{"date": it["date"].isoformat(), "text": it["text"], "url": it["url"],
+                                    "title": ranking.nice_title(it["title"]), "source": self._scope_label(it["scope"])}
+                                   for it in res["timeline"]]
             return hits
         if "wissen" in srcs:
             try:
@@ -623,9 +627,7 @@ class App:
             try:
                 acct = self._acct_for(g, ctx)
                 # Natuerliche Frage -> Stichwort-Gruppen (Stamm, Synonyme) statt woertlicher Volltextsuche
-                groups = [[re.sub(r'["*]', "", a) for a in g] for g in wis.query_groups(query)]
-                groups = [[a for a in g if len(a) >= 3] for g in groups]
-                groups = [g for g in groups if g] or [[query]]
+                groups = ranking.own_groups(query) or [[query]]
                 res = await anyio.to_thread.run_sync(lambda: self._imap(acct, lambda c: mb.search_messages(
                     c, folder="INBOX", all_folders=True, text=None, from_addr=None, to_addr=None, subject=None,
                     body=None, since=None, before=None, unread=None, flagged=None, limit=min(limit, 10),
@@ -638,6 +640,62 @@ class App:
         self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="lmu_suche",
                          detail={"sources": sorted(srcs), "query_len": len(query)})
         return out
+
+    def answer_sources(self, ctx: GrantCtx, query: str, max_sources: int = 8) -> tuple[list[dict], list[dict]]:
+        """Quellen fuer die KI-Antwort: beste aktuelle Treffer mit Ausschnitten (+ kommende Termine)."""
+        from . import ki as kim
+        scopes = [x for x in self._wissen_scopes(ctx, [], kick=False) if not x.startswith("altfragen:")]
+        res = ranking.rank(self.wissen, query, scopes, limit=12)
+        # Ausschnitte rund um alle Suchbegriffe inkl. Synonyme (Merkblatt sagt "Erster Abschnitt", nicht "Physikum")
+        terms = sorted({re.sub(r'["*]', "", a).strip() for g in wis.query_groups(query) for a in g} - {""},
+                       key=len, reverse=True) or [w for w in re.findall(r"\w{4,}", query)]
+        fresh = [r for r in res["rows"] if not r["_akt"]["note"]]
+        old = [r for r in res["rows"] if r["_akt"]["note"]]
+        # Dokumente mit erkannten kommenden Terminen immer mitgeben (sonst fehlt der KI genau das Datum)
+        tl_urls = list(dict.fromkeys(it["url"] for it in res["timeline"]))
+        extra = []
+        for u in tl_urls:
+            if not any(r["url"] == u for r in fresh[:max_sources]):
+                row = self.wissen.get(u)
+                if row:
+                    extra.append({**dict(row), "_akt": {"note": None}})
+        chosen = (extra + fresh)[:max_sources] if extra else fresh[:max_sources]
+        chosen += old[:2] if len(fresh) < 3 else []
+        sources = []
+        for r in chosen:
+            full = self.wissen.get(r["url"])
+            text = (full["text"] if full else "") or r.get("snip") or ""
+            chunk = res["passages"].get(r["url"], (None, 0))[0]
+            when = (full["modified"] if full else None) or ""
+            origin = self._scope_label(r["scope"]) + (f", Stand {when[:10]}" if when else "")
+            sources.append({"url": r["url"], "title": ranking.nice_title(r["title"], r["kind"]), "origin": origin,
+                            "source": self._scope_label(r["scope"]), "scope": r["scope"],
+                            "outdated": r["_akt"]["note"], "excerpt": kim.excerpt(text, terms, chunk, limit=2000)})
+        timeline = [{"date": it["date"].isoformat(), "text": it["text"], "url": it["url"]} for it in res["timeline"]]
+        return sources, timeline
+
+    def file_for(self, ctx: GrantCtx, url: str) -> tuple[str, str, bytes] | str:
+        """Datei aus der Wissensbasis fuer den Download: (Name, Typ, Bytes) oder eine URL zum Weiterleiten
+        (oeffentliche Dateien direkt bei der Quelle). Wirft LookupError/PermissionError."""
+        row = self.wissen.get(url)
+        if not row:
+            raise LookupError("Diese Datei ist nicht in der Wissensbasis.")
+        scope = row["scope"]
+        if scope != "public" and scope not in self._wissen_scopes(ctx, [], kick=False):
+            raise PermissionError("Kein Zugriff auf diese Quelle.")
+        limit = self.cfg.download_max_mb * 1024 * 1024
+        if scope == "public":
+            return url
+        if scope.startswith("moodle:"):
+            if "pluginfile.php" not in url:
+                raise LookupError("Das ist eine Moodle-Seite, keine Datei - bitte in Moodle oeffnen.")
+            return self.moodle.download_raw(ctx, url, limit)
+        if scope == "oc":
+            from .kalender import OC_BASE
+            path = url[len(OC_BASE):]
+            ctype, name, data = self.oc._run(ctx, lambda c: c.download(path, limit))
+            return name or path.rsplit("/", 1)[-1], ctype, data
+        raise LookupError("Fuer diese Quelle gibt es keinen Download.")
 
     def _acct_for(self, g, ctx: GrantCtx) -> mb.Account:
         return mb.Account(grant_id=g.id, email=g.email, profile=PROFILES[g.profile], imap_user=g.imap_user,

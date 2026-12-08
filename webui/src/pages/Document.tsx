@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowUpRight, ChevronsDown, FileText } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, ChevronsDown, Download, FileText } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Header } from "../components/Header";
 import { Highlight } from "../components/Highlight";
@@ -34,6 +34,8 @@ export function DocumentPage({ me, onLogout }: { me: Me; onLogout: () => void })
   const paras = useMemo(() => (doc?.text ?? "").split(/\n{2,}|\n(?=[-•*] )/).map((p) => p.trim()).filter(Boolean), [doc]);
   const k = doc ? sourceKey(doc.scope, doc.scope) : "web";
   const hits = terms.length && doc?.text ? (doc.text.match(new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "giu")) || []).length : 0;
+  const openUrl = doc ? doc.url.replace("/webservice/pluginfile.php", "/pluginfile.php") : "";
+  const downloadable = !!doc && (doc.type === "pdf" || /pluginfile\.php|\.(pdf|docx?|pptx?|xlsx?|zip)(\?|$)/i.test(doc.url));
   const date = doc ? meaningfulDate({ type: doc.type, document_date: doc.document_date, last_checked: doc.as_of }) : null;
 
   return (
@@ -66,9 +68,15 @@ export function DocumentPage({ me, onLogout }: { me: Me; onLogout: () => void })
               <span className="text-xs text-zinc-400">Stand {fmtDate(doc.as_of, true)}</span>
             </div>
             <div className="mt-5 flex flex-wrap gap-2">
-              <a href={doc.url} target="_blank" rel="noopener noreferrer"
+              {downloadable && (
+                <a href={api.fileUrl(doc.url)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-zinc-900 px-3.5 text-sm font-medium text-white hover:bg-zinc-700 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200">
+                  <Download className="h-4 w-4" /> Herunterladen
+                </a>
+              )}
+              <a href={openUrl} target="_blank" rel="noopener noreferrer"
                 className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900">
-                Original öffnen <ArrowUpRight className="h-4 w-4" />
+                {k === "moodle" ? "In Moodle öffnen" : k === "oc" ? "Im OC öffnen" : "Original öffnen"} <ArrowUpRight className="h-4 w-4" />
               </a>
               {hits > 0 && (
                 <Button variant="secondary" size="sm" className="h-9" onClick={jump}>

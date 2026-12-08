@@ -32,7 +32,8 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
-export type Me = { email: string; name: string; oc_access: boolean };
+export type AiStatus = { available: boolean; enabled: boolean; consent: boolean; used_today: number; limit: number };
+export type Me = { email: string; name: string; oc_access: boolean; ai: AiStatus };
 
 export type WissenHit = {
   source: string; // "Web (oeffentlich)" | "OC (intern)" | "Moodle" | "Altfragen"
@@ -46,7 +47,15 @@ export type WissenHit = {
   last_checked: string | null;
   live_check?: string;
   shared?: boolean;
+  display_title?: string;
+  open_url?: string;
+  downloadable?: boolean;
+  possibly_outdated?: string;
+  upcoming_dates?: string[];
 };
+
+export type TimelineItem = { date: string; text: string; url: string; title: string; source: string };
+export type AiSource = { n: number; title: string; url: string; source: string; scope: string; outdated: string | null };
 
 export type Altfrage = {
   subject: string | null;
@@ -72,6 +81,7 @@ export type SearchResult = {
   notes?: string[];
   best_passage?: BestPassage;
   terms?: string[];
+  timeline?: TimelineItem[];
 };
 
 export type DocResult = {
@@ -107,4 +117,55 @@ export const api = {
   refresh: (source: string) =>
     req<{ ok: boolean; notes: string[] }>("/api/web/sync/refresh", { method: "POST", body: JSON.stringify({ source }) }),
   telegramLink: () => req<{ url: string; valid_minutes: number }>("/api/web/telegram/link", { method: "POST" }),
+  aiSettings: (enabled: boolean) =>
+    req<{ ok: boolean; ai: AiStatus }>("/api/web/ai/settings", { method: "POST", body: JSON.stringify({ enabled }) }),
+  fileUrl: (url: string) => `/api/web/file?${new URLSearchParams({ url })}`,
+  attachmentUrl: (folder: string, uid: number, index: number) =>
+    `/api/web/mail/attachment?${new URLSearchParams({ folder, uid: String(uid), index: String(index) })}`,
 };
+
+/** KI-Antwort als Datenstrom (Server-Sent Events ueber fetch, damit Fehlercodes lesbar sind). */
+export async function streamAnswer(
+  q: string,
+  on: { sources: (s: AiSource[]) => void; delta: (t: string) => void; done: (d: { cached?: boolean; empty?: boolean }) => void; fail: (msg: string, status?: number) => void },
+  signal: AbortSignal,
+) {
+  let r: Response;
+  try {
+    r = await fetch(`/api/web/answer?${new URLSearchParams({ q })}`, { credentials: "same-origin", headers: { "X-Studi": "1" }, signal });
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") on.fail("Keine Verbindung.");
+    return;
+  }
+  if (!r.ok || !r.body) {
+    let msg = `Fehler ${r.status}`;
+    try { msg = (await r.json()).error || msg; } catch { /* leer */ }
+    on.fail(msg, r.status);
+    return;
+  }
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i: number;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const ev = block.match(/^event: (.+)$/m)?.[1];
+        const data = block.match(/^data: (.*)$/m)?.[1];
+        if (!ev || data === undefined) continue;
+        const d = JSON.parse(data);
+        if (ev === "sources") on.sources(d);
+        else if (ev === "delta") on.delta(d.text);
+        else if (ev === "done") on.done(d);
+        else if (ev === "fail") on.fail(d.error);
+      }
+    }
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") on.fail("Verbindung unterbrochen.");
+  }
+}

@@ -410,6 +410,22 @@ def web_test():
     check(any(h["url"] == "https://example.org/geheim" for h in res.get("wissen", [])),
           "offener Kurs mit Moodle-Zugang sichtbar (ohne Einschreibung)", str(res)[:300])
     app.wissen.set_course(999999, "Offener Testkurs", False, "zuteilung")
+    r = w.get("/api/web/file", params={"url": "https://example.org/geheim"}, headers=ck)
+    check(r.status_code == 403, "Download aus fremdem Kurs: 403")
+    r = w.get("/api/web/file", params={"url": "https://example.org/gibtsnicht"}, headers=ck)
+    check(r.status_code == 404, "Download unbekannte Datei: 404")
+    r = w.get("/api/web/file", params={"url": "https://example.org/rueckmeldung"}, headers=ck, follow_redirects=False)
+    check(r.status_code == 302 and r.headers["location"] == "https://example.org/rueckmeldung",
+          "oeffentliche Datei: Weiterleitung zur Quelle")
+    check(w.get("/api/web/me", headers=ck).json()["ai"]["enabled"], "KI-Antworten standardmaessig an")
+    r = w.post("/api/web/ai/settings", json={"enabled": False}, headers=ck)
+    check(r.status_code == 403, "KI-Einstellung nur mit X-Studi-Header")
+    r = w.post("/api/web/ai/settings", json={"enabled": False}, headers={**ck, "X-Studi": "1"})
+    check(r.status_code == 200 and not r.json()["ai"]["enabled"], "KI-Antworten abschaltbar")
+    r = w.get("/api/web/answer", params={"q": "Wann muss ich mich zurueckmelden?"}, headers=ck)
+    check(r.status_code in (409, 503), "abgeschaltet: keine KI-Antwort (keine Kosten)", str(r.status_code))
+    w.post("/api/web/ai/settings", json={"enabled": True}, headers={**ck, "X-Studi": "1"})
+    check(w.get("/api/web/me", headers=ck).json()["ai"]["enabled"], "KI-Antworten wieder an")
     sync = w.get("/api/web/sync", headers=ck).json()
     check({"web", "oc", "moodle", "telegram", "altfragen", "mail"} <= set(sync) and sync["mail"]["address"] == USER,
           "Sync-Uebersicht", str(sync)[:300])
