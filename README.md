@@ -79,6 +79,11 @@ Aktualitaet: `lmu_suche` prueft die Top-Web-Treffer live (304/200/404), `lmu_wis
 Oeffnen live (Web direkt, OC via Tunnel, Moodle via API); weggefallene Seiten werden entfernt. Treffer tragen
 `document_date` (PDF-Metadaten/Last-Modified) und `last_checked`. Nicht enthalten: Pruefungsamt-Portal (Bot-Schutz),
 MMRS (nur MWN). Tools: `lmu_suche`, `lmu_wissen_seite`, `lmu_wissen_quellen`.
+Grosse Dateien: Downloads gestreamt in eine Temp-Datei (`mwn.stream_to_tempfile`, bis 150 MB), Text direkt aus der
+Datei (`oc.extract_document_file`). Moodle-Ressourcen (`mod/resource`) speichern den Dateitext im eigenen Eintrag.
+Bild-PDFs (< 40 Zeichen/Seite) bekommen Texterkennung: tesseract deu+eng (apt `tesseract-ocr-deu`), 1 Thread, nice 10,
+eine Erkennung je Prozess; live 45 s, Index 15 min/Datei (Moodle 30 min/Kurslauf, Drive 90 min/Nacht), Text mit
+`[Texterkennung (OCR) ...]` markiert. Unvollstaendig erkannte Dateien holt der naechste Lauf nach.
 
 ### Semantische Suche (hybrid)
 `lmu-embed.service` (`embedsvc.py`, 127.0.0.1:8096, User lmumail, nice 15, max 5 GB): Modell
