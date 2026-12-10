@@ -32,6 +32,32 @@ USER_AGENT = "LMU-Bruecke/1.1 (+https://lmu-mail.alexanderfesl.com)"
 EDUVPN_PORTAL = "https://lmu.eduvpn.lrz.de/vpn-user-portal"
 HELPER_SOCKET = "/run/lmu-wg-helper.sock"
 MAX_BODY = 15 * 1024 * 1024
+# Dateien, die nur gelesen (Text extrahiert) werden: werden gestreamt in eine temporaere Datei geschrieben,
+# daher unabhaengig vom Arbeitsspeicher. Folien-PDFs sind wegen eingebetteter Bilder oft > 15 MB.
+MAX_FILE = 150 * 1024 * 1024
+
+
+def stream_to_tempfile(stream, max_bytes: int, suffix: str = "") -> str:
+    """Antwort in 1-MB-Bloecken in eine temporaere Datei schreiben (nie ganz im Speicher). -> Pfad.
+    Der Aufrufer loescht die Datei (os.unlink). Wirft MwnError, wenn max_bytes ueberschritten wird."""
+    import os
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="lmu-dl-", suffix=suffix[-12:] if suffix else "")
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise MwnError(f"Datei zu gross (max. {max_bytes // (1024 * 1024)} MB).")
+                out.write(chunk)
+    except BaseException:
+        os.unlink(path)
+        raise
+    return path
 
 
 class MwnError(Exception):

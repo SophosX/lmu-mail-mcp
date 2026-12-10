@@ -16,6 +16,7 @@ import html
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -654,11 +655,27 @@ def drive_fetch(url: str, limit: int = 60 * 1024 * 1024) -> tuple[str, str, byte
     return meta["name"], mt, get(f"{DRIVE_API}/{fid}?alt=media&supportsAllDrives=true", True)
 
 
+_GOOGLE_RATE_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"}
+MAX_DRIVE_BACKOFF_S = 45 * 60      # hoechstens so lange pro Lauf auf Google warten, danach naechste Nacht
+
+
+def _google_reason(ex: urllib.error.HTTPError) -> str:
+    """Grund einer Google-API-Fehlerantwort (z. B. 'userRateLimitExceeded', 'cannotDownloadFile'), '' wenn unbekannt
+    (etwa die HTML-Seite 'Sorry...' bei zu vielen automatischen Abrufen)."""
+    try:
+        body = json.loads(ex.read(20000) or b"{}")
+        errs = (body.get("error") or {}).get("errors") or []
+        return (errs[0].get("reason") if errs else "") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
     """Oeffentlichen Drive-Ordner rekursiv ueber die Drive API v3 lesen (API-Schluessel; die HTML-Downloadpfade sind
     laut robots.txt fuer automatischen Abruf gesperrt). Unveraenderte Dateien (modifiedTime) werden nicht neu geladen.
     Dateien bleiben bei Google - gespeichert wird nur der Text fuer die Suche, Downloads laufen ueber den Drive-Link."""
-    from .oc import extract_document
+    from .oc import extract_document_file
+    from .mwn import MAX_FILE, stream_to_tempfile
     key = google_key()
     sid = src["id"]
     if not key:
@@ -672,8 +689,45 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
         req = urllib.request.Request(f"{url}{sep}key={key}", headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r:
             data = r.read(limit + 1)
+        if len(data) > limit:      # frueher stillschweigend abgeschnitten -> kaputtes PDF, kein Text
+            raise ValueError(f"Antwort groesser als {limit // (1024 * 1024)} MB")
         time.sleep(1.5 if binary else 0.25)       # Downloads gemaechlich - Google bremst sonst
         return data if binary else json.loads(data)
+
+    def download(file_id: str, name: str) -> str:
+        """Datei gestreamt in eine temporaere Datei (Folien-PDFs sind oft > 25 MB). -> Pfad"""
+        req = urllib.request.Request(f"{DRIVE_API}/{file_id}?alt=media&supportsAllDrives=true&key={key}",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            path = stream_to_tempfile(r, MAX_FILE, os.path.splitext(name)[1])
+        time.sleep(1.5)
+        return path
+
+    waited = 0.0
+
+    def polite(fn):
+        """Google-Bremse (403/429 wegen Abrufrate) respektieren: warten und es spaeter erneut versuchen, statt
+        sofort aufzugeben (exponentielles Backoff wie von Google empfohlen; gleiche Verbindung, kein Umweg).
+        Dateibezogene Sperren (z. B. Download vom Eigentuemer verboten) -> Fehler nur fuer diese Datei."""
+        nonlocal waited
+        wait = 60
+        while True:
+            try:
+                return fn()
+            except urllib.error.HTTPError as ex:
+                if ex.code not in (403, 429):
+                    raise
+                reason = _google_reason(ex)
+                ex.reason_text = reason
+                if reason and reason not in _GOOGLE_RATE_REASONS:
+                    raise
+                if reason == "dailyLimitExceeded" or waited + wait > MAX_DRIVE_BACKOFF_S:
+                    ex.stop_run = True
+                    raise
+                log_fn(f"{sid}: Google bremst (HTTP {ex.code} {reason or 'ohne Grund'}) - warte {wait}s")
+                time.sleep(wait)
+                waited += wait
+                wait = min(wait * 2, 900)
 
     files, folders = [], [(src["folder_id"], [])]
     while folders and len(files) < src.get("max_files", 3000):
@@ -693,7 +747,7 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
             if not page:
                 break
     changed = errors = 0
-    throttled = 0          # Google bremst automatischen Abruf ("Sorry..."/429) -> fuer diesen Lauf aufhoeren
+    throttled = 0          # Google bremst dauerhaft (Backoff ausgeschoepft) -> fuer diesen Lauf aufhoeren
     for f, trail in files:
         url = f.get("webViewLink") or f"https://drive.google.com/file/d/{f['id']}/view"
         title = " › ".join(trail + [f["name"]])
@@ -714,25 +768,27 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
             mt = f["mimeType"]
             size = int(f.get("size") or 0)
             if mt in _EXPORT:
-                data = api(f"{DRIVE_API}/{f['id']}/export?mimeType={urllib.parse.quote(_EXPORT[mt])}", True,
-                           MAX_DOC_BYTES)
+                data = polite(lambda: api(f"{DRIVE_API}/{f['id']}/export?mimeType={urllib.parse.quote(_EXPORT[mt])}",
+                                          True, MAX_DOC_BYTES))
                 text = extract_xlsx(data) if mt.endswith("spreadsheet") else data.decode("utf-8", "replace")
-            elif size <= MAX_DOC_BYTES and re.search(r"pdf|word|officedocument|opendocument|text/|presentation|sheet",
-                                                       mt):
-                data = api(f"{DRIVE_API}/{f['id']}?alt=media&supportsAllDrives=true", True, MAX_DOC_BYTES)
-                if "sheet" in mt or f["name"].lower().endswith((".xlsx", ".xlsm")):
-                    text = extract_xlsx(data)
-                else:
-                    text, _info = extract_document(f["name"], mt, data)
-            throttled = 0
+            elif size <= MAX_FILE and re.search(r"pdf|word|officedocument|opendocument|text/|presentation|sheet", mt):
+                tmp = polite(lambda: download(f["id"], f["name"]))
+                try:
+                    if "sheet" in mt or f["name"].lower().endswith((".xlsx", ".xlsm")):
+                        with open(tmp, "rb") as fh:
+                            text = extract_xlsx(fh.read())
+                    else:
+                        text, _info = extract_document_file(f["name"], mt, tmp)
+                finally:
+                    os.unlink(tmp)
         except Exception as ex:  # noqa: BLE001
             errors += 1
             code = getattr(ex, "code", None)
-            if code in (403, 429):
-                throttled += 1
-                if throttled == 3:
-                    log_fn(f"{sid}: Google bremst den Abruf (HTTP {code}) - Rest beim naechsten Lauf")
-            log_fn(f"  Fehler bei {title[:80]}: {type(ex).__name__} {code or ''}")
+            if getattr(ex, "stop_run", False):
+                throttled = 3
+                log_fn(f"{sid}: Google bremst den Abruf weiter (HTTP {code} {getattr(ex, 'reason_text', '')}) "
+                       f"- Rest beim naechsten Lauf")
+            log_fn(f"  Fehler bei {title[:80]}: {type(ex).__name__} {code or ''} {getattr(ex, 'reason_text', '')}")
             if old and old["etag"]:     # alte Fassung behalten, spaeter erneut versuchen
                 db.touch(url)
                 continue
@@ -828,9 +884,32 @@ def index_oc(db: WissenDB, oc_service, ctx, *, max_docs: int = 300, chunk: int =
     return {"stored": stored, "changed": changed}
 
 
+def _indexable_file(f: dict) -> bool:
+    return (f.get("filename") or "").lower().endswith((".pdf", ".docx", ".pptx", ".odt", ".txt"))
+
+
+def _moodle_file_text(moodle, ctx, f: dict, max_file_mb: int) -> str | None:
+    """Moodle-Datei gestreamt laden und nur den Text behalten (Bilder werden ignoriert). None bei Fehler."""
+    from .oc import extract_document_file
+    try:
+        name, ctype, tmp = moodle.download_to_file(ctx, f["fileurl"], max_file_mb * 1024 * 1024)
+    except Exception as ex:  # noqa: BLE001
+        log.warning("Moodle-Datei %s nicht ladbar: %s", (f.get("filename") or "")[:60], str(ex)[:80])
+        return None
+    try:
+        text, info = extract_document_file(name, ctype, tmp)
+    finally:
+        os.unlink(tmp)
+    if text is None:
+        log.warning("Moodle-Datei %s: %s", (f.get("filename") or "")[:60], info.get("extract_error"))
+    return text
+
+
 def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: int = 150,
-                        max_file_mb: int = 20, prune: bool = True) -> dict:
-    """Ein Med.Moodle-Kurs -> scope 'moodle:<id>' (Struktur, Seiten, Ankuendigungen, Dateien als Text)."""
+                        max_file_mb: int = 150, prune: bool = True, fetch_url: str = "") -> dict:
+    """Ein Med.Moodle-Kurs -> scope 'moodle:<id>' (Struktur, Seiten, Ankuendigungen, Dateien als Text).
+    Datei-Ressourcen bekommen den Dateitext in ihren eigenen Eintrag; max_files begrenzt die Downloads pro Lauf
+    (fetch_url: diese eine Ressource auf jeden Fall laden - Live-Abruf ueber lmu_wissen_seite)."""
     from .oc import extract_document
     cid, cname = course["course_id"], course["name"] or f"Kurs {course['course_id']}"
     sid = f"moodle:{cid}"
@@ -888,30 +967,57 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
                     except Exception:
                         pass
             pidx = next((f for f in fl if f.get("filename") == "index.html"), None) if m.get("modname") == "page" else None
+            lastmod = str(pidx.get("timemodified")) if pidx else ""
+            # Datei-Ressourcen: Text der Datei(en) im Eintrag selbst speichern - so liefern Suche und
+            # lmu_wissen_seite fuer mod/resource/view.php den Volltext statt nur "Typ: resource, Dateien: ...".
+            tfiles = [f for f in fl if _indexable_file(f)] if m.get("modname") == "resource" else []
+            if tfiles:
+                stamp = "dateien:" + ",".join(str(f.get("timemodified") or 0) for f in tfiles)
+                old = db.get(url)
+                if old and old["lastmod"] == stamp and old["text"]:
+                    db.touch(url)
+                    continue
+                contents, complete = [], True
+                for f in tfiles:
+                    furl = (f.get("fileurl") or "").split("?")[0]
+                    prev = db.get(furl)        # frueherer Einzeleintrag der Datei: als Zwischenspeicher nutzen
+                    text = prev["text"] if prev and prev["lastmod"] == str(f.get("timemodified")) else None
+                    if text is None and (f.get("filesize") or 0) <= max_file_mb * 1024 * 1024 and \
+                            (files < max_files or url == fetch_url):
+                        text = _moodle_file_text(moodle, ctx, f, max_file_mb)
+                        files += 1
+                        time.sleep(0.3)
+                    if text is None:
+                        complete = False
+                        if prev:
+                            db.touch(furl)     # alte Fassung nicht wegraeumen, solange der neue Text fehlt
+                    elif text.strip():
+                        contents.append(f"Inhalt der Datei {f.get('filename')}:\n{text}")
+                if not complete and old and len(old["text"] or "") > len("\n\n".join(parts)) + 40:
+                    db.touch(url)              # bisherigen (volleren) Text behalten, naechster Lauf versucht es erneut
+                    continue
+                parts += contents
+                lastmod = stamp if complete else ""
             changed += db.upsert(url=url, scope=sid, source=sid, title=mtitle, text="\n\n".join(parts), kind="moodle",
-                                 lastmod=str(pidx.get("timemodified")) if pidx else "")
+                                 lastmod=lastmod)
             ts = max([f.get("timemodified") or 0 for f in fl] + [0])
             if ts:
                 with db._lock:
                     db.db.execute("UPDATE docs SET modified=? WHERE url=?",
                                   (time.strftime("%Y-%m-%d", time.localtime(ts)), url))
-            if m.get("modname") in ("resource", "folder"):
+            if m.get("modname") == "folder":
                 for f in fl:
                     if files >= max_files:
                         break
-                    fn = (f.get("filename") or "").lower()
-                    if not fn.endswith((".pdf", ".docx", ".pptx", ".odt", ".txt")) or \
-                            (f.get("filesize") or 0) > max_file_mb * 1024 * 1024:
+                    if not _indexable_file(f) or (f.get("filesize") or 0) > max_file_mb * 1024 * 1024:
                         continue
                     furl = (f.get("fileurl") or "").split("?")[0]
                     old = db.get(furl)
                     if old and old["lastmod"] == str(f.get("timemodified")):
                         db.touch(furl)
                         continue
-                    try:
-                        name, ctype, data = moodle.download_raw(ctx, f["fileurl"], max_file_mb * 1024 * 1024)
-                        text, _ = extract_document(name, ctype, data)
-                    except Exception:
+                    text = _moodle_file_text(moodle, ctx, f, max_file_mb)
+                    if text is None:
                         continue
                     files += 1
                     if text and len(text) > 40:

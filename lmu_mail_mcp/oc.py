@@ -282,26 +282,62 @@ def submit_semester(c, page_path: str, page: str, semester: str):
 
 
 # --------------------------------------------------------------------------- Dateien
+MAX_PDF_PAGES = 400
+
+
+def pdf_text(src) -> tuple[str, int]:
+    """Nur den Text eines PDFs (Pfad oder Bytes) -> (Text, Seitenzahl). Bilder werden nicht geladen.
+    pypdfium2 liest seitenweise (bei einem Pfad ohne die ganze Datei in den Speicher zu holen), pypdf als Rueckfall."""
+    try:
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument(src)
+        try:
+            n = len(pdf)
+            parts = []
+            for i in range(min(n, MAX_PDF_PAGES)):
+                page = pdf[i]
+                tp = page.get_textpage()
+                parts.append(tp.get_text_range())
+                tp.close()
+                page.close()
+        finally:
+            pdf.close()
+        text = "\n".join(parts).replace("\r\n", "\n").replace("\r", "\n")
+        if text.strip():
+            return text, n
+    except Exception:  # noqa: BLE001 - Rueckfall auf pypdf
+        pass
+    import logging as _lg
+    _lg.getLogger("pypdf").setLevel(_lg.ERROR)
+    from pypdf import PdfReader
+    reader = PdfReader(src if isinstance(src, str) else io.BytesIO(src))
+    return "\n".join((p.extract_text() or "") for p in reader.pages[:MAX_PDF_PAGES]), len(reader.pages)
+
+
+def _is_pdf(name: str, ctype: str, head: bytes) -> bool:
+    return ctype == "application/pdf" or name.lower().endswith(".pdf") or head[:5] == b"%PDF-"
+
+
+def _office_text(zsrc, low: str) -> str:
+    with zipfile.ZipFile(zsrc) as z:
+        if low.endswith(".pptx"):
+            xml = "\n".join(z.read(n).decode("utf-8", "replace") for n in sorted(z.namelist())
+                            if re.match(r"ppt/slides/slide\d+\.xml$", n))
+        else:
+            xml = z.read("word/document.xml" if low.endswith(".docx") else "content.xml").decode("utf-8")
+    xml = re.sub(r"</w:p>|</text:p>|</text:h>|</a:p>", "\n", xml)
+    return html.unescape(re.sub(r"<[^>]+>", "", xml))
+
+
 def extract_document(name: str, ctype: str, data: bytes) -> tuple[str | None, dict]:
     info: dict = {"filename": name, "content_type": ctype, "size_kb": round(len(data) / 1024, 1)}
     low = name.lower()
     try:
-        if ctype == "application/pdf" or low.endswith(".pdf") or data[:5] == b"%PDF-":
-            import logging as _lg
-            _lg.getLogger("pypdf").setLevel(_lg.ERROR)
-            from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(data))
-            info["pages"] = len(reader.pages)
-            return "\n".join((p.extract_text() or "") for p in reader.pages[:200]), info
+        if _is_pdf(name, ctype, data):
+            text, info["pages"] = pdf_text(data)
+            return text, info
         if low.endswith((".docx", ".odt", ".pptx")):
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                if low.endswith(".pptx"):
-                    xml = "\n".join(z.read(n).decode("utf-8", "replace") for n in sorted(z.namelist())
-                                    if re.match(r"ppt/slides/slide\d+\.xml$", n))
-                else:
-                    xml = z.read("word/document.xml" if low.endswith(".docx") else "content.xml").decode("utf-8")
-            xml = re.sub(r"</w:p>|</text:p>|</text:h>|</a:p>", "\n", xml)
-            return html.unescape(re.sub(r"<[^>]+>", "", xml)), info
+            return _office_text(io.BytesIO(data), low), info
         if ctype.startswith("text/") or low.endswith((".txt", ".csv", ".html", ".htm")):
             text = data.decode("utf-8", errors="replace")
             return (html_to_text(text) if "html" in ctype or low.endswith((".html", ".htm")) else text), info
@@ -310,6 +346,33 @@ def extract_document(name: str, ctype: str, data: bytes) -> tuple[str | None, di
         return None, info
     info["extract_error"] = "Dateityp wird nicht als Text unterstuetzt."
     return None, info
+
+
+def extract_document_file(name: str, ctype: str, path: str) -> tuple[str | None, dict]:
+    """Wie extract_document, aber fuer eine (grosse) Datei auf der Platte - PDFs und Office-Dateien werden
+    direkt aus der Datei gelesen, ohne sie komplett in den Arbeitsspeicher zu laden."""
+    import os
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        head = fh.read(8)
+    low = name.lower()
+    if _is_pdf(name, ctype, head) or low.endswith((".docx", ".odt", ".pptx")):
+        info: dict = {"filename": name, "content_type": ctype, "size_kb": round(size / 1024, 1)}
+        try:
+            if _is_pdf(name, ctype, head):
+                text, info["pages"] = pdf_text(path)
+                return text, info
+            return _office_text(path, low), info
+        except Exception as ex:  # noqa: BLE001
+            info["extract_error"] = f"Text nicht extrahierbar: {type(ex).__name__}"
+            return None, info
+    if size > 20 * 1024 * 1024:
+        return None, {"filename": name, "content_type": ctype, "size_kb": round(size / 1024, 1),
+                      "extract_error": "Dateityp wird bei dieser Groesse nicht als Text unterstuetzt."}
+    with open(path, "rb") as fh:
+        text, info = extract_document(name, ctype, fh.read())
+    info["size_kb"] = round(size / 1024, 1)
+    return text, info
 
 
 def filter_student_rows(text: str, student_id: str | None) -> tuple[str, dict]:

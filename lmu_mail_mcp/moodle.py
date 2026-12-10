@@ -26,7 +26,7 @@ from collections import defaultdict
 
 from . import crypto, mwn, userkeys
 from .mailbox import html_to_text
-from .oc import extract_document, filter_student_rows
+from .oc import extract_document, extract_document_file, filter_student_rows
 
 TZ_NAME = "Europe/Berlin"
 UNTRUSTED_NOTICE = (
@@ -222,9 +222,60 @@ class MoodleService:
             raise MoodleError("Moodle verweigert den Dateizugriff: " + json.loads(data).get("message", "")[:150])
         return urllib.parse.unquote(path.rsplit("/", 1)[-1]), ctype, data
 
+    def download_to_file(self, ctx, file_url: str, max_bytes: int = mwn.MAX_FILE) -> tuple[str, str, str]:
+        """Wie download_raw, aber gestreamt in eine temporaere Datei (grosse Folien-PDFs).
+        -> (Dateiname, Content-Type, Pfad); der Aufrufer loescht die Datei."""
+        import os
+        u = urllib.parse.urlsplit(file_url)
+        if u.scheme != "https" or u.hostname != self.host or "pluginfile.php/" not in u.path:
+            raise MoodleError("Nur Datei-Links aus Med.Moodle (pluginfile.php) erlaubt - aus moodle_course_contents.")
+        path = u.path if u.path.startswith("/webservice/") else "/webservice" + u.path
+        q = [(k, v) for k, v in urllib.parse.parse_qsl(u.query) if k != "token"]
+        name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+
+        def fetch(tok):
+            url = f"{self.base}{path}?" + urllib.parse.urlencode(q + [("token", tok)])
+            req = urllib.request.Request(url, headers={"User-Agent": mwn.USER_AGENT})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                ctype = r.headers.get_content_type() or ""
+                try:
+                    tmp = mwn.stream_to_tempfile(r, max_bytes, os.path.splitext(name)[1])
+                except mwn.MwnError as ex:
+                    raise MoodleError(str(ex))
+                return ctype, tmp
+
+        def json_error(ctype, tmp):
+            if ctype != "application/json":
+                return None
+            with open(tmp, "rb") as fh:
+                head = fh.read(4000)
+            return head if head[:1] == b"{" else None
+
+        try:
+            ctype, tmp = fetch(self._token(ctx))
+            head = json_error(ctype, tmp)
+            if head and b"invalidtoken" in head[:500]:
+                os.unlink(tmp)
+                ctype, tmp = fetch(self._token(ctx, renew=True))
+                head = json_error(ctype, tmp)
+        except urllib.error.HTTPError as ex:
+            raise MoodleError(f"Datei nicht abrufbar (HTTP {ex.code}).")
+        if head and b"exception" in head[:300]:
+            os.unlink(tmp)
+            try:
+                msg = json.loads(head).get("message", "")
+            except ValueError:
+                msg = ""
+            raise MoodleError("Moodle verweigert den Dateizugriff: " + msg[:150])
+        return name, ctype, tmp
+
     def read_file(self, ctx, file_url: str, student_id: str | None, search: str | None, max_chars: int) -> dict:
-        name, ctype, data = self.download_raw(ctx, file_url)
-        text, info = extract_document(name, ctype, data)
+        import os
+        name, ctype, tmp = self.download_to_file(ctx, file_url)
+        try:
+            text, info = extract_document_file(name, ctype, tmp)
+        finally:
+            os.unlink(tmp)
         if text is None:
             return info
         text, finfo = filter_student_rows(text, student_id)

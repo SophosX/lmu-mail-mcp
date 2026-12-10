@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -581,13 +582,16 @@ class App:
         if scope.startswith("moodle:"):
             cid = int(scope.split(":", 1)[1])
             if "pluginfile.php" in url:
-                name, ctype, data = self.moodle.download_raw(ctx, url, wis.MAX_DOC_BYTES)
-                text, _ = ocm.extract_document(name, ctype, data)
+                name, ctype, tmp = self.moodle.download_to_file(ctx, url)
+                try:
+                    text, _ = ocm.extract_document_file(name, ctype, tmp)
+                finally:
+                    os.unlink(tmp)
                 ch = self.wissen.upsert(url=url, scope=scope, source=scope, title=row["title"], text=text or "",
                                         kind="pdf", lastmod=row["lastmod"] or "")
                 return self.wissen.get(url), "updated" if ch else "unchanged"
             course = next((c for c in self._user_courses(ctx) if c["course_id"] == cid), {"course_id": cid, "name": ""})
-            wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False)
+            wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False, fetch_url=url)
             new = self.wissen.get(url)
             return new, ("unchanged" if new and new["hash"] == row["hash"] else ("updated" if new else "gone"))
         return row, "unreachable"
