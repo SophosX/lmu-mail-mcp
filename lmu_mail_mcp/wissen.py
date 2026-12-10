@@ -656,7 +656,8 @@ def drive_fetch(url: str, limit: int = 60 * 1024 * 1024) -> tuple[str, str, byte
 
 
 _GOOGLE_RATE_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"}
-MAX_DRIVE_BACKOFF_S = 45 * 60      # hoechstens so lange pro Lauf auf Google warten, danach naechste Nacht
+MAX_DRIVE_BACKOFF_S = 45 * 60
+DRIVE_OCR_TOTAL_S = 90 * 60     # Texterkennung (Bild-PDFs) hoechstens 1,5 h pro Nachtlauf, Rest in den Folgenaechten      # hoechstens so lange pro Lauf auf Google warten, danach naechste Nacht
 
 
 def _google_reason(ex: urllib.error.HTTPError) -> str:
@@ -674,8 +675,9 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
     """Oeffentlichen Drive-Ordner rekursiv ueber die Drive API v3 lesen (API-Schluessel; die HTML-Downloadpfade sind
     laut robots.txt fuer automatischen Abruf gesperrt). Unveraenderte Dateien (modifiedTime) werden nicht neu geladen.
     Dateien bleiben bei Google - gespeichert wird nur der Text fuer die Suche, Downloads laufen ueber den Drive-Link."""
-    from .oc import extract_document_file
+    from .oc import OCR_BACKGROUND_S, extract_document_file, ocr_final
     from .mwn import MAX_FILE, stream_to_tempfile
+    ocr_deadline = time.monotonic() + DRIVE_OCR_TOTAL_S     # Texterkennung fuer Bild-PDFs: Gesamtbudget pro Lauf
     key = google_key()
     sid = src["id"]
     if not key:
@@ -757,6 +759,7 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
             db.touch(url)
             continue
         text, kind = "", "pdf"
+        ocr_pending = False
         if throttled >= 3:      # nicht weiter anfragen; Platzhalter ohne etag -> naechster Lauf holt nach
             if not old:
                 db.upsert(url=url, scope="public", source=sid, title=title, text=f"Datei im Studi-Drive: {title}",
@@ -778,7 +781,12 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
                         with open(tmp, "rb") as fh:
                             text = extract_xlsx(fh.read())
                     else:
-                        text, _info = extract_document_file(f["name"], mt, tmp)
+                        budget = max(0.0, min(OCR_BACKGROUND_S, ocr_deadline - time.monotonic()))
+                        text, _info = extract_document_file(f["name"], mt, tmp, budget)
+                        if _info.get("ocr"):
+                            log_fn(f"  Texterkennung {f['name'][:60]}: {_info['ocr']}")
+                        if not ocr_final(_info, budget):
+                            ocr_pending = True      # Budget aufgebraucht -> Text vorerst ohne OCR, spaeter nachholen
                 finally:
                     os.unlink(tmp)
         except Exception as ex:  # noqa: BLE001
@@ -793,6 +801,8 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
                 db.touch(url)
                 continue
             mod = ""                    # ohne etag -> wird beim naechsten Lauf erneut geladen
+        if ocr_pending:
+            mod = ""                    # Bild-PDF ohne (vollstaendige) Texterkennung -> naechster Lauf erneut
         # auch ohne Text auffindbar (Name + Ordnerpfad), z. B. Bilder/Videos
         body = (text or "").strip() or f"Datei im Studi-Drive: {title}"
         changed += db.upsert(url=url, scope="public", source=sid, title=title, text=body, kind=kind, etag=mod,
@@ -888,29 +898,42 @@ def _indexable_file(f: dict) -> bool:
     return (f.get("filename") or "").lower().endswith((".pdf", ".docx", ".pptx", ".odt", ".txt"))
 
 
-def _moodle_file_text(moodle, ctx, f: dict, max_file_mb: int) -> str | None:
-    """Moodle-Datei gestreamt laden und nur den Text behalten (Bilder werden ignoriert). None bei Fehler."""
-    from .oc import extract_document_file
+def _moodle_file_text(moodle, ctx, f: dict, max_file_mb: int, ocr_s: float = 0) -> tuple[str | None, bool]:
+    """Moodle-Datei gestreamt laden und nur den Text behalten; Bild-PDFs bekommen bis zu ocr_s Sekunden
+    Texterkennung. -> (Text oder None bei Fehler, endgueltig?). Nicht endgueltig = OCR nur teilweise/ausgelassen,
+    naechster Lauf versucht es erneut."""
+    from .oc import extract_document_file, ocr_final
     try:
         name, ctype, tmp = moodle.download_to_file(ctx, f["fileurl"], max_file_mb * 1024 * 1024)
     except Exception as ex:  # noqa: BLE001
         log.warning("Moodle-Datei %s nicht ladbar: %s", (f.get("filename") or "")[:60], str(ex)[:80])
-        return None
+        return None, False
     try:
-        text, info = extract_document_file(name, ctype, tmp)
+        text, info = extract_document_file(name, ctype, tmp, ocr_s)
     finally:
         os.unlink(tmp)
     if text is None:
         log.warning("Moodle-Datei %s: %s", (f.get("filename") or "")[:60], info.get("extract_error"))
-    return text
+    if info.get("ocr"):
+        log.info("Moodle-Datei %s: Texterkennung %s", (f.get("filename") or "")[:60], info["ocr"])
+    return text, ocr_final(info, ocr_s)
 
 
 def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: int = 150,
-                        max_file_mb: int = 150, prune: bool = True, fetch_url: str = "") -> dict:
+                        max_file_mb: int = 150, prune: bool = True, fetch_url: str = "",
+                        ocr_s: float | None = None, ocr_total_s: float = 30 * 60) -> dict:
     """Ein Med.Moodle-Kurs -> scope 'moodle:<id>' (Struktur, Seiten, Ankuendigungen, Dateien als Text).
     Datei-Ressourcen bekommen den Dateitext in ihren eigenen Eintrag; max_files begrenzt die Downloads pro Lauf
-    (fetch_url: diese eine Ressource auf jeden Fall laden - Live-Abruf ueber lmu_wissen_seite)."""
-    from .oc import extract_document
+    (fetch_url: diese eine Ressource auf jeden Fall laden - Live-Abruf ueber lmu_wissen_seite).
+    Bild-PDFs: Texterkennung bis ocr_s Sekunden pro Datei, hoechstens ocr_total_s pro Lauf."""
+    from .oc import OCR_BACKGROUND_S, extract_document
+    ocr_s = OCR_BACKGROUND_S if ocr_s is None else ocr_s
+    ocr_deadline = time.monotonic() + ocr_total_s
+
+    def file_text(f: dict) -> tuple[str | None, bool]:
+        left = ocr_deadline - time.monotonic()
+        return _moodle_file_text(moodle, ctx, f, max_file_mb, max(0.0, min(ocr_s, left)))
+
     cid, cname = course["course_id"], course["name"] or f"Kurs {course['course_id']}"
     sid = f"moodle:{cid}"
     started = time.time()
@@ -982,18 +1005,19 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
                     furl = (f.get("fileurl") or "").split("?")[0]
                     prev = db.get(furl)        # frueherer Einzeleintrag der Datei: als Zwischenspeicher nutzen
                     text = prev["text"] if prev and prev["lastmod"] == str(f.get("timemodified")) else None
+                    final = True
                     if text is None and (f.get("filesize") or 0) <= max_file_mb * 1024 * 1024 and \
                             (files < max_files or url == fetch_url):
-                        text = _moodle_file_text(moodle, ctx, f, max_file_mb)
+                        text, final = file_text(f)
                         files += 1
                         time.sleep(0.3)
-                    if text is None:
+                    if text is None or not final:
                         complete = False
                         if prev:
                             db.touch(furl)     # alte Fassung nicht wegraeumen, solange der neue Text fehlt
-                    elif text.strip():
+                    if text and text.strip():
                         contents.append(f"Inhalt der Datei {f.get('filename')}:\n{text}")
-                if not complete and old and len(old["text"] or "") > len("\n\n".join(parts)) + 40:
+                if not complete and old and len(old["text"] or "") > len("\n\n".join(parts + contents)) + 40:
                     db.touch(url)              # bisherigen (volleren) Text behalten, naechster Lauf versucht es erneut
                     continue
                 parts += contents
@@ -1016,13 +1040,14 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
                     if old and old["lastmod"] == str(f.get("timemodified")):
                         db.touch(furl)
                         continue
-                    text = _moodle_file_text(moodle, ctx, f, max_file_mb)
+                    text, final = file_text(f)
                     if text is None:
                         continue
                     files += 1
                     if text and len(text) > 40:
                         changed += db.upsert(url=furl, scope=sid, source=sid, title=f"{mtitle} › {f.get('filename')}",
-                                             text=text, kind="pdf", lastmod=str(f.get("timemodified")))
+                                             text=text, kind="pdf",
+                                             lastmod=str(f.get("timemodified")) if final else "")
                         with db._lock:
                             db.db.execute("UPDATE docs SET modified=? WHERE url=?", (time.strftime(
                                 "%Y-%m-%d", time.localtime(f.get("timemodified") or time.time())), furl))

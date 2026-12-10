@@ -584,14 +584,17 @@ class App:
             if "pluginfile.php" in url:
                 name, ctype, tmp = self.moodle.download_to_file(ctx, url)
                 try:
-                    text, _ = ocm.extract_document_file(name, ctype, tmp)
+                    text, finfo = ocm.extract_document_file(name, ctype, tmp, ocm.OCR_LIVE_S)
                 finally:
                     os.unlink(tmp)
+                # Bild-PDF nur teilweise erkannt -> lastmod leeren, der naechste Indexlauf erkennt es vollstaendig
+                final = ocm.ocr_final(finfo, ocm.OCR_LIVE_S)
                 ch = self.wissen.upsert(url=url, scope=scope, source=scope, title=row["title"], text=text or "",
-                                        kind="pdf", lastmod=row["lastmod"] or "")
+                                        kind="pdf", lastmod=(row["lastmod"] or "") if final else "")
                 return self.wissen.get(url), "updated" if ch else "unchanged"
             course = next((c for c in self._user_courses(ctx) if c["course_id"] == cid), {"course_id": cid, "name": ""})
-            wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False, fetch_url=url)
+            wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False, fetch_url=url,
+                                    ocr_s=ocm.OCR_LIVE_S)
             new = self.wissen.get(url)
             return new, ("unchanged" if new and new["hash"] == row["hash"] else ("updated" if new else "gone"))
         return row, "unreachable"
@@ -1621,7 +1624,7 @@ class App:
                 sid = self._student_id(ctx, student_id)
 
                 def work():
-                    text, info = ocm.extract_document(name, ctype, data)
+                    text, info = ocm.extract_document(name, ctype, data, ocm.OCR_LIVE_S)
                     if text is None:
                         return info
                     text, finfo = ocm.filter_student_rows(text, sid)

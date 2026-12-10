@@ -26,7 +26,7 @@ from collections import defaultdict
 
 from . import crypto, mwn, userkeys
 from .mailbox import html_to_text
-from .oc import extract_document, extract_document_file, filter_student_rows
+from .oc import OCR_LIVE_S, extract_document, extract_document_file, filter_student_rows
 
 TZ_NAME = "Europe/Berlin"
 UNTRUSTED_NOTICE = (
@@ -273,11 +273,15 @@ class MoodleService:
         import os
         name, ctype, tmp = self.download_to_file(ctx, file_url)
         try:
-            text, info = extract_document_file(name, ctype, tmp)
+            text, info = extract_document_file(name, ctype, tmp, OCR_LIVE_S)
         finally:
             os.unlink(tmp)
         if text is None:
             return info
+        ocr = info.get("ocr") or {}
+        if ocr.get("abgebrochen") in ("zeit", "belegt"):
+            info["ocr_hinweis"] = ("Bild-PDF: Texterkennung im direkten Abruf nur teilweise. Der vollstaendige Text "
+                                   "kommt mit der naechsten Indexierung in die Wissensbasis (lmu_suche/lmu_wissen_seite).")
         text, finfo = filter_student_rows(text, student_id)
         if finfo["student_list"]:
             info.update({k: v for k, v in finfo.items() if k != "student_list"})
