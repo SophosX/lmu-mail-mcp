@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 from . import crypto, mwn, userkeys
+from . import kalender_teilen as teilen
 
 log = logging.getLogger("lmu_mail_mcp.kalender")
 
@@ -213,11 +214,19 @@ class CalendarService:
         with self.access.lock(ctx.email):
             c = self._cache.get(ctx.grant_id)
             age = time.time() - c.fetched if c else None
-            if c and (age < self.ttl and not refresh or age < 120):
-                return c.events, c.fetched
-            events = self._refresh(ctx)
-            self._cache[ctx.grant_id] = Cached(time.time(), events)
-            return events, self._cache[ctx.grant_id].fetched
+            if not (c and (age < self.ttl and not refresh or age < 120)):
+                events = self._refresh(ctx)
+                c = self._cache[ctx.grant_id] = Cached(time.time(), events)
+            self._share(ctx, c)
+            return c.events, c.fetched
+
+    def _share(self, ctx, c: Cached) -> None:
+        """Freigaben bedienen: eigene Termine fuer Lesende ablegen, eigenen Lese-Schluessel anlegen."""
+        try:
+            teilen.ensure_viewer_key(self.store, ctx)
+            teilen.publish(self.store, ctx.email, c.events, c.fetched)
+        except Exception:  # noqa: BLE001 - der eigene Abruf darf daran nie scheitern
+            log.exception("Stundenplan-Freigabe fehlgeschlagen")
 
     def _refresh(self, ctx) -> list[Event]:
         gid = ctx.grant_id

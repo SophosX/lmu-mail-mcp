@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS calendars (
     grant_id TEXT PRIMARY KEY, enc_vpn BLOB, vpn_expires REAL, enc_feed BLOB,
     status TEXT, detail TEXT, last_fetch REAL, events INTEGER, updated REAL);
 CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, student_id TEXT, updated REAL);
+CREATE TABLE IF NOT EXISTS calendar_shares (owner TEXT NOT NULL, viewer TEXT NOT NULL, owner_name TEXT,
+    created REAL NOT NULL, PRIMARY KEY (owner, viewer));
+CREATE TABLE IF NOT EXISTS calendar_snapshots (owner TEXT NOT NULL, viewer TEXT NOT NULL, fetched REAL NOT NULL,
+    pk TEXT NOT NULL, blob BLOB NOT NULL, updated REAL NOT NULL, PRIMARY KEY (owner, viewer));
 CREATE TABLE IF NOT EXISTS secrets (
     grant_id TEXT NOT NULL, name TEXT NOT NULL, blob BLOB NOT NULL, updated REAL NOT NULL,
     PRIMARY KEY (grant_id, name));
@@ -211,6 +215,8 @@ class Store:
             self._db.execute("DELETE FROM audit WHERE email=?", (email,))
             self._db.execute("DELETE FROM sends WHERE email=?", (email,))
             self._db.execute("DELETE FROM login_failures WHERE email=?", (email,))
+            self._db.execute("DELETE FROM calendar_shares WHERE owner=? OR viewer=?", (email, email))
+            self._db.execute("DELETE FROM calendar_snapshots WHERE owner=? OR viewer=?", (email, email))
         return len(grants)
 
     # -- Tokens -------------------------------------------------------------
@@ -345,6 +351,36 @@ class Store:
         v = _s.token_hex(32)
         self._x("INSERT OR IGNORE INTO prefs VALUES ('', 'pepper', ?, ?)", (v, time.time()))
         return bytes.fromhex(self._one("SELECT value FROM prefs WHERE email='' AND key='pepper'")["value"])
+
+    # -- Geteilte Stundenplaene (siehe kalender_teilen.py) ------------------------
+    def calendar_shares(self, *, owner: str | None = None, viewer: str | None = None) -> list[sqlite3.Row]:
+        q, args = "SELECT * FROM calendar_shares WHERE 1=1", []
+        if owner:
+            q += " AND owner=?"; args.append(owner.lower())
+        if viewer:
+            q += " AND viewer=?"; args.append(viewer.lower())
+        return self._all(q + " ORDER BY owner, viewer", tuple(args))
+
+    def add_calendar_share(self, owner: str, viewer: str, owner_name: str | None) -> None:
+        self._x("INSERT OR REPLACE INTO calendar_shares VALUES (?,?,?,?)",
+                (owner.lower(), viewer.lower(), owner_name, time.time()))
+
+    def remove_calendar_share(self, owner: str, viewer: str) -> int:
+        with self._lock:
+            self._db.execute("DELETE FROM calendar_snapshots WHERE owner=? AND viewer=?", (owner.lower(), viewer.lower()))
+            return self._db.execute("DELETE FROM calendar_shares WHERE owner=? AND viewer=?",
+                                    (owner.lower(), viewer.lower())).rowcount
+
+    def get_calendar_snapshot(self, owner: str, viewer: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM calendar_snapshots WHERE owner=? AND viewer=?", (owner.lower(), viewer.lower()))
+
+    def save_calendar_snapshot(self, owner: str, viewer: str, fetched: float, pk: str, blob: bytes) -> None:
+        with self._lock:
+            if not self._db.execute("SELECT 1 FROM calendar_shares WHERE owner=? AND viewer=?",
+                                    (owner.lower(), viewer.lower())).fetchone():
+                return                                   # Freigabe inzwischen entfernt
+            self._db.execute("INSERT OR REPLACE INTO calendar_snapshots VALUES (?,?,?,?,?,?)",
+                             (owner.lower(), viewer.lower(), fetched, pk, blob, time.time()))
 
     # -- Einstellungen pro Person (z. B. Studienabschnitt) ----------------------
     def get_pref(self, email: str, key: str) -> str | None:

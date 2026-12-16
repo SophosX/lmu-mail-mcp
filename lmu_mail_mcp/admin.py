@@ -10,6 +10,9 @@
   audit [--email X] [-n 50]     Zugriffsprotokoll
   create-key --email X [...]    API-Schluessel erstellen (fragt Passwort verdeckt ab)
   health [--notify]             Selbsttest (lokal, oeffentlich, LRZ-Server); optional ntfy-Alarm
+  calendar-shares               Geteilte Stundenplaene auflisten
+  calendar-share --owner A --viewer B [--name N] [--reason ..]   A teilt Stundenplan mit B (N = Anzeigename von A)
+  calendar-unshare --owner A --viewer B [--reason ..]            Freigabe und Kopie entfernen
 """
 
 from __future__ import annotations
@@ -232,6 +235,45 @@ def cmd_set_scopes(store, cfg, args):
     print(f"{g.id} ({g.email}, {g.label}): {' '.join(g.scopes)}  ->  {' '.join(scopes)}")
 
 
+def cmd_calendar_shares(store, cfg, args):
+    rows = store.calendar_shares()
+    if not rows:
+        print("Keine Freigaben.")
+    for r in rows:
+        snap = store.get_calendar_snapshot(r["owner"], r["viewer"])
+        key = "ja" if store.get_pref(r["viewer"], "kal_share_pk") else "noch nicht"
+        print(f"{r['owner']:<32} -> {r['viewer']:<32} Name: {r['owner_name'] or '-':<20} seit {_ts(r['created'])}  "
+              f"Schluessel Lesende: {key:<10} Kopie: {_ts(snap['fetched']) if snap else '-'}")
+
+
+def _known_user(store, email):
+    if not store.list_grants(email):
+        sys.exit(f"Unbekannte Person (keine Verbindung): {email}")
+
+
+def cmd_calendar_share(store, cfg, args):
+    owner, viewer = args.owner.strip().lower(), args.viewer.strip().lower()
+    if owner == viewer:
+        sys.exit("owner und viewer sind gleich")
+    _known_user(store, owner)
+    _known_user(store, viewer)
+    name = args.name or next((g.sender_name for g in store.list_grants(owner) if g.sender_name), None)
+    store.add_calendar_share(owner, viewer, name)
+    store.audit(email=owner, grant_id=None, client="Admin", action="calendar_shared_by_admin",
+                detail={"viewer": viewer, "name": name, "reason": args.reason or ""})
+    print(f"{owner} ({name or '-'}) teilt den Stundenplan jetzt mit {viewer}. Die Kopie entsteht beim naechsten "
+          f"eigenen Abruf von {owner}, sobald {viewer} einmal den Stundenplan genutzt hat (Schluessel).")
+
+
+def cmd_calendar_unshare(store, cfg, args):
+    owner, viewer = args.owner.strip().lower(), args.viewer.strip().lower()
+    n = store.remove_calendar_share(owner, viewer)
+    if n:
+        store.audit(email=owner, grant_id=None, client="Admin", action="calendar_unshared_by_admin",
+                    detail={"viewer": viewer, "reason": args.reason or ""})
+    print("entfernt" if n else "keine solche Freigabe")
+
+
 def main():
     p = argparse.ArgumentParser(prog="lmu-mail-admin", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -254,6 +296,11 @@ def main():
     s.add_argument("--claude-code", action="store_true", help="direkt in Claude Code (root, user scope) eintragen")
     s.add_argument("--claude-code-name", default="lmu-mail")
     s = sub.add_parser("health"); s.add_argument("--notify", action="store_true")
+    sub.add_parser("calendar-shares")
+    s = sub.add_parser("calendar-share"); s.add_argument("--owner", required=True); s.add_argument("--viewer", required=True)
+    s.add_argument("--name"); s.add_argument("--reason")
+    s = sub.add_parser("calendar-unshare"); s.add_argument("--owner", required=True)
+    s.add_argument("--viewer", required=True); s.add_argument("--reason")
     args = p.parse_args()
 
     cfg = load_config()
@@ -261,7 +308,8 @@ def main():
     try:
         {"stats": cmd_stats, "grants": cmd_grants, "revoke": cmd_revoke, "set-scopes": cmd_set_scopes, "delete-user": cmd_delete_user,
          "block": cmd_block, "unblock": cmd_unblock, "audit": cmd_audit, "create-key": cmd_create_key,
-         "health": cmd_health}[args.cmd](store, cfg, args)
+         "health": cmd_health, "calendar-shares": cmd_calendar_shares, "calendar-share": cmd_calendar_share,
+         "calendar-unshare": cmd_calendar_unshare}[args.cmd](store, cfg, args)
     finally:
         _fix_ownership(cfg.db_path)
 

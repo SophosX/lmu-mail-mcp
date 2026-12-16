@@ -36,6 +36,18 @@ Tool-Anfrage (nur dann ist das Passwort entschluesselbar):
 4. Termine 30 min im RAM; VPN-Konfig + Feed-Link AES-GCM mit dem Datenschluessel der Verbindung in Tabelle `calendars`.
 Tools: `list_calendar_events`, `search_calendar_events`, `calendar_status` (Scope `mail:read`). Ersteinrichtung ~10-20 s.
 
+### Geteilte Stundenplaene (`kalender_teilen.py`, seit 2026-12-16)
+Eine Person kann ihren Stundenplan mit einer anderen teilen (Alexander <-> Peter). Weil nur die eigene Person ihren
+Stundenplan laden kann, gibt es eine **verschluesselte Kopie**: Bei jedem eigenen Abruf (Bot, studi., Kalender-Relay)
+legt der Dienst die Termine fuer jede lesende Person ab, verschluesselt mit deren X25519-Schluessel (ECIES: X25519 +
+HKDF-SHA256 + AES-256-GCM, Tabelle `calendar_snapshots`). Der private Schluessel der lesenden Person liegt mit ihrem
+Personenschluessel verschluesselt (`user_secrets` `kal_share_sk`), der oeffentliche in `prefs` (`kal_share_pk`); er
+entsteht beim ersten eigenen Stundenplan-Abruf oder bei `shared_calendar_events`. Geteilt werden nur Datum, Uhrzeit,
+Titel, Ort, Status (keine Beschreibungen/Zoom-Links). Stand = letzter eigener Abruf der teilenden Person (`as_of`).
+Tool `shared_calendar_events(person, start_date, end_date, text)`; `calendar_status` zeigt die Freigaben.
+Freigaben nur durch den Betreiber: `lmu-mail-admin calendar-share --owner A --viewer B [--name N]`,
+`calendar-unshare`, `calendar-shares` (jeweils im Audit). `delete-user` entfernt Freigaben und Kopien.
+
 ### Weiterer OC-Zugriff (`oc.py`, gemeinsamer Tunnel-Zugang `zugang.py`)
 OC-Sitzung (Cookies) pro Verbindung 20 min im RAM, Passwort nur zum (Neu-)Login waehrend einer Anfrage.
 Lesen (`mail:read`): `oc_list_my_courses` (/de/oc_event/course_list), `oc_list_bookable_courses` (/de/oc_event/tree_book),
@@ -120,6 +132,7 @@ Backup: nicht noetig – DB enthaelt nur verschluesselte, ohnehin widerrufbare V
 ## Test
 `tests/e2e_greenmail.py` – kompletter OAuth-Ablauf + alle Mail-Tools gegen GreenMail (Docker), Anleitung im Kopf der Datei.
 `tests/test_kalender.py` – offline: iCal-Parser, Zeitfilter, WireGuard-/Portal-Parsing, Feed-URL-Pruefung.
+`tests/test_kalender_teilen.py` – offline: geteilte Stundenplaene (Verschluesselung, Freigaben, Passwortwechsel).
 
 ## Update
 Root-Helfer bei Aenderung: `install -m 0755 deploy/lmu-wg-helper /usr/local/sbin/` (Units `deploy/lmu-wg-helper.socket`,
