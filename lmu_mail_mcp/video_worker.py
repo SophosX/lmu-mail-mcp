@@ -269,6 +269,8 @@ class Worker:
         self.medien = md.MedienDB(cfg.media_db_path, cfg.media_cache_dir, cfg.media_images_dir) \
             if cfg.enable_media else None
         self._video_track: dict[str, str] = {}
+        self._slides_lock = threading.Lock()
+        self._slides_active: set[str] = set()
 
     # -- Vorbereitung (Download-Threads)
     def prepare(self, r) -> Path:
@@ -403,6 +405,17 @@ class Worker:
 
     # -- Folien (Haupt-Thread, nach der Transkription bzw. nachgeholt)
     def do_slides(self, oc: str) -> None:
+        with self._slides_lock:                 # Haupt- und Datei-Thread koennen dasselbe Video greifen
+            if oc in self._slides_active:
+                return
+            self._slides_active.add(oc)
+        try:
+            self._do_slides(oc)
+        finally:
+            with self._slides_lock:
+                self._slides_active.discard(oc)
+
+    def _do_slides(self, oc: str) -> None:
         video = self.work / f"{oc}.video.mp4"
         uri = self._video_track.pop(oc, "")
         self.db.request_slides(oc)
@@ -449,6 +462,16 @@ class Worker:
         last_clean = 0.0
         work = self.work / "medien"
         while not self.stop.is_set():
+            # angeforderte Folien sofort (nicht erst nach der laufenden Transkription)
+            try:
+                srow = self.db.claim_slides(min_priority=10) if self.cfg.enable_slides else None
+            except Exception:  # noqa: BLE001
+                log.exception("Folien-Warteschlange nicht lesbar")
+                srow = None
+            if srow is not None:
+                if not self._slides_job(srow):
+                    return
+                continue
             try:
                 r = self.medien.one("SELECT url FROM files WHERE status='queued' AND priority>=10 LIMIT 1")
                 if r is None and self.busy.is_set():       # Hintergrund-Bestand nur, wenn sonst nichts laeuft

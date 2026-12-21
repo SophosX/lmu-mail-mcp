@@ -99,6 +99,16 @@ def _tesseract(g, langs: str, psm: int, timeout: float, min_conf: float = 55) ->
     return clean_ocr("\n".join(" ".join(ws) for _, ws in sorted(lines.items())))
 
 
+_REAL_WORD = re.compile(r"[^\W\d_]{4,}")
+
+
+def meaningful(text: str) -> str:
+    """Bildtext nur behalten, wenn mindestens zwei echte Woerter (>= 4 Buchstaben) oder ein langes (>= 7) darin
+    stehen - Fotos, Filme und Schemata ohne Schrift liefern sonst Buchstabensalat ('won', 'foe')."""
+    ws = _REAL_WORD.findall(text or "")
+    return text if len(ws) >= 2 or any(len(w) >= 7 for w in ws) else ""
+
+
 def ocr(img, langs: str = OCR_LANGS, thorough: bool = False, timeout: float = 120) -> str:
     """Bild (PIL) mit tesseract lesen (ein Thread). thorough (Folien): zusaetzlich doppelt vergroessert und
     schwarz-weiss - liest Tabellen/Text auf farbigem Grund, an denen der normale Durchgang scheitert; Zeilen beider
@@ -110,7 +120,7 @@ def ocr(img, langs: str = OCR_LANGS, thorough: bool = False, timeout: float = 12
         g = g.resize((int(g.width * f), int(g.height * f)), Image.LANCZOS)
     first = _tesseract(g, langs, 3, timeout)
     if not thorough:
-        return first
+        return meaningful(first)
     up = g if g.width >= 2000 else g.resize((g.width * 2, g.height * 2), Image.LANCZOS)
     second = _tesseract(up.point(lambda p: 255 if p > 125 else 0), langs, 6, timeout)
     out, seen = [], set()
@@ -120,7 +130,7 @@ def ocr(img, langs: str = OCR_LANGS, thorough: bool = False, timeout: float = 12
             continue
         seen |= ws
         out.append(ln)
-    return "\n".join(out)
+    return meaningful("\n".join(out))
 
 
 def jpeg_bytes(img, max_side: int = 1600, quality: int = 82) -> bytes:
