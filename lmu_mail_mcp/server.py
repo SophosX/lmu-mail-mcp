@@ -2058,7 +2058,7 @@ class App:
                 raise ToolError("Die Datei konnte nicht gelesen werden.")
             self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="datei_bilder",
                              detail={"url": url[:100], "seite": seite, "bild": bild, "ok": "error" not in res})
-            out = {"_security_notice": ocm.UNTRUSTED_NOTICE, **res}
+            out = {"_security_notice": mdl.UNTRUSTED_NOTICE, **res}
             if img:
                 import json as _json
                 return [TextContent(type="text", text=_json.dumps(out, ensure_ascii=False)),
