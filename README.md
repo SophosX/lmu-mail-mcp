@@ -168,8 +168,18 @@ wandelt Office-Dateien mit LibreOffice (`libreoffice-impress-nogui`, `-writer-no
 Bilder heraus (>= 120 px, gleiche einmal, Logos auf >= 3 Seiten weg; `/var/lib/lmu-mail-mcp/datei-bilder/`), liest Text in
 Bildern und schreibt je Datei `<datei-url>#medien` (kind `dateiinhalt`, Text der Altformate + Bildtexte) in die
 Wissensbasis. Stuendlich `cleanup`: Dateien, deren Moodle-Eintrag weg ist, verschwinden samt Bildern.
+**Studi-Drive und OC** (seit 2026-12-21 abends): Der Drive-Crawler (`crawl_drive`, Nachtlauf 04:30) legt geaenderte
+Dateien nach der Texterkennung ebenfalls ab und laedt pro Lauf bis zu `DRIVE_MEDIA_PER_RUN` = 400 noch fehlende nach
+(PDF/Office/Bilddateien per Download, Google Docs/Slides als PDF-Export, .ppt wird jetzt ueberhaupt erst gelesen);
+`#medien`-Eintraege aus dem Drive: scope `public`, Quelle `medien:drive` (Lernmaterial, kein Altersabzug). OC-Info-PDFs
+legt der OC-Indexer und der Live-Abruf ab (Stand = Pruefsumme; scope `oc`, Quelle `medien:oc`). Ausserhalb von Moodle
+gibt es keinen privaten Bereich - Dateien mit Daten anderer Studierender werden dort gar nicht abgelegt.
+Bilddateien (jpg/png/...) gelten als einseitiges Dokument: das Bild selbst (Seite 1 = Bild 1) plus Texterkennung.
+
 Tool `datei_bilder(url, seite, bild, datei)`: Uebersicht (Seiten mit Ueberschrift, Bilder mit Bildtext), Seite als Bild
-(pypdfium2, 1400 px) oder einzelnes Bild; `lmu_suche`-Treffer zeigen `images`/`slides`, wenn es Bilder gibt.
+(pypdfium2, 1400 px) oder einzelnes Bild; `lmu_suche`-Treffer zeigen `images`/`slides`, wenn es Bilder gibt (Drive-
+Dateien immer). Fehlt eine Datei im Zwischenspeicher, laedt das Tool sie selbst: eigener Moodle-Kurs ueber den Index,
+Drive ueber die Drive API, OC-PDF ueber den Tunnel der Person.
 `enable_media`, `media_ocr_images` in config.toml.
 
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).

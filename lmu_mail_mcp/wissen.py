@@ -11,6 +11,7 @@ Crawler: hoeflich (robots.txt, 1 Anfrage/s pro Host, bedingte Abrufe), nur erlau
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import html
 import io
@@ -677,6 +678,7 @@ def drive_fetch(url: str, limit: int = 60 * 1024 * 1024) -> tuple[str, str, byte
 
 _GOOGLE_RATE_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"}
 MAX_DRIVE_BACKOFF_S = 45 * 60
+DRIVE_MEDIA_PER_RUN = 400       # so viele Dateien pro Nachtlauf zusaetzlich fuer Seitenansicht/Bilder laden
 DRIVE_OCR_TOTAL_S = 90 * 60     # Texterkennung (Bild-PDFs) hoechstens 1,5 h pro Nachtlauf, Rest in den Folgenaechten      # hoechstens so lange pro Lauf auf Google warten, danach naechste Nacht
 
 
@@ -724,6 +726,43 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
             path = stream_to_tempfile(r, MAX_FILE, os.path.splitext(name)[1])
         time.sleep(1.5)
         return path
+
+    def export_pdf(file_id: str) -> str:
+        """Google-Dokument/-Praesentation als PDF (fuer Seitenansicht und Bilder; Export max. 10 MB). -> Pfad"""
+        req = urllib.request.Request(f"{DRIVE_API}/{file_id}/export?mimeType=application%2Fpdf&key={key}",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            path = stream_to_tempfile(r, MAX_FILE, ".pdf")
+        time.sleep(1.5)
+        return path
+
+    media_budget = DRIVE_MEDIA_PER_RUN if MEDIA is not None else 0
+
+    def media_name(f: dict) -> str:
+        """Dateiname im Zwischenspeicher ('' = nicht ablegen): Google-Dokumente/-Folien als PDF."""
+        if f["mimeType"] in ("application/vnd.google-apps.document", "application/vnd.google-apps.presentation"):
+            return f["name"] + ".pdf"
+        from .medien import MEDIA_EXT
+        return f["name"] if f["name"].lower().endswith(MEDIA_EXT) else ""
+
+    def media_fetch(f: dict, url: str, title: str, text: str) -> None:
+        """Datei nur fuer den Zwischenspeicher nachladen (Text ist schon im Index)."""
+        nonlocal media_budget
+        name = media_name(f)
+        stamp = _iso_ts(f.get("modifiedTime") or "")
+        if not name or media_budget <= 0 or int(f.get("size") or 0) > MAX_FILE or not media_missing(url, stamp):
+            return
+        media_budget -= 1
+        try:
+            tmp = polite(lambda: export_pdf(f["id"]) if name != f["name"] else download(f["id"], f["name"]))
+        except Exception as ex:  # noqa: BLE001
+            if getattr(ex, "stop_run", False):
+                media_budget = 0
+            log_fn(f"  Zwischenspeicher {title[:70]}: {type(ex).__name__} {getattr(ex, 'code', '') or ''}")
+            return
+        if not media_store(url, tmp, doc_url=url, scope="public", title=title, filename=name, stamp=stamp,
+                           text=text):
+            os.unlink(tmp)
 
     waited = 0.0
 
@@ -777,6 +816,8 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
         old = db.get(url)
         if old and old["etag"] == mod and old["text"]:
             db.touch(url)
+            if throttled < 3:
+                media_fetch(f, url, title, old["text"])
             continue
         text, kind = "", "pdf"
         ocr_pending = False
@@ -796,6 +837,7 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
                 text = extract_xlsx(data) if mt.endswith("spreadsheet") else data.decode("utf-8", "replace")
             elif size <= MAX_FILE and re.search(r"pdf|word|officedocument|opendocument|text/|presentation|sheet", mt):
                 tmp = polite(lambda: download(f["id"], f["name"]))
+                kept = False
                 try:
                     if "sheet" in mt or f["name"].lower().endswith((".xlsx", ".xlsm")):
                         with open(tmp, "rb") as fh:
@@ -808,7 +850,11 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
                         if not ocr_final(_info, budget):
                             ocr_pending = True      # Budget aufgebraucht -> Text vorerst ohne OCR, spaeter nachholen
                 finally:
-                    os.unlink(tmp)
+                    if MEDIA is not None and media_name(f) == f["name"]:
+                        kept = media_store(url, tmp, doc_url=url, scope="public", title=title, filename=f["name"],
+                                           stamp=_iso_ts(mod), text=text or "")
+                    if not kept:
+                        os.unlink(tmp)
         except Exception as ex:  # noqa: BLE001
             errors += 1
             code = getattr(ex, "code", None)
@@ -829,6 +875,8 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
                              lastmod=(f.get("modifiedTime") or "")[:10])
         with db._lock:
             db.db.execute("UPDATE docs SET modified=? WHERE url=?", ((f.get("modifiedTime") or "")[:10] or None, url))
+        if throttled < 3 and mod:
+            media_fetch(f, url, title, body)
     removed = db.prune(sid, started - 60) if files else 0
     db.run(sid, finished=time.time(), pages=len(files), changed=changed, errors=errors,
            note=f"ok, {removed} entfernt")
@@ -839,6 +887,7 @@ def crawl_drive(db: WissenDB, src: dict, log_fn=print) -> dict:
 
 def crawl_public(only: str | None = None) -> None:
     db = WissenDB()
+    init_media()
     fetcher = PublicFetcher()
     for src in load_sources():
         if only and src["id"] != only:
@@ -881,6 +930,8 @@ def index_oc(db: WissenDB, oc_service, ctx, *, max_docs: int = 300, chunk: int =
                         qpath = urllib.parse.quote(path, safe="/")   # Leerzeichen/Umlaute in Dateinamen
                         ctype, name, data = c.download(qpath, MAX_DOC_BYTES)
                         text, _ = extract_document(name or path.rsplit("/", 1)[-1], ctype, data)
+                        media_store_bytes(OC_BASE + qpath, data, scope="oc", filename=name or path.rsplit("/", 1)[-1],
+                                          title=urllib.parse.unquote(path.rsplit("/", 1)[-1]), text=text or "")
                         if text and len(text) > 40:
                             fname = urllib.parse.unquote(path.rsplit("/", 1)[-1])
                             first = next((ln.strip() for ln in text.splitlines() if len(ln.strip()) > 15), "")
@@ -952,19 +1003,81 @@ def _indexable_file(f: dict) -> bool:
     return (f.get("filename") or "").lower().endswith((".pdf", ".docx", ".pptx", ".odt", ".txt") + _TEXTLESS)
 
 
-def _cache_put(f: dict, tmp: str, cache: dict | None, text: str) -> bool:
-    """Geladene Moodle-Datei in den Zwischenspeicher verschieben (statt loeschen). -> verschoben?"""
+def init_media() -> None:
+    """Datei-Zwischenspeicher fuer Prozesse ausserhalb der App (Crawler) einrichten, wenn eingeschaltet."""
+    global MEDIA, MEDIA_MAX_BYTES
+    if MEDIA is not None:
+        return
+    try:
+        from .config import load_config
+        from .medien import MedienDB
+        cfg = load_config()
+        if cfg.enable_media:
+            MEDIA = MedienDB(cfg.media_db_path, cfg.media_cache_dir, cfg.media_images_dir)
+            MEDIA_MAX_BYTES = int(cfg.media_cache_max_gb * 10**9)
+    except Exception as ex:  # noqa: BLE001
+        log.warning("Datei-Zwischenspeicher nicht verfuegbar: %s", str(ex)[:120])
+
+
+def media_store(url: str, tmp: str, *, doc_url: str, scope: str, title: str, filename: str, stamp: int,
+                text: str = "") -> bool:
+    """Geladene Datei (Moodle, Studi-Drive, OC) in den Zwischenspeicher verschieben statt loeschen - fuer Seiten-
+    ansicht, Bilder und Bildtexte. Dateien mit Daten anderer Studierender ausserhalb von Moodle (dort gibt es den
+    Bereich moodle-privat) werden nicht abgelegt. -> verschoben? (False: Aufrufer loescht tmp)"""
     from .medien import MEDIA_EXT
-    if MEDIA is None or not cache or not (f.get("filename") or "").lower().endswith(MEDIA_EXT):
+    if MEDIA is None or not filename.lower().endswith(MEDIA_EXT):
+        return False
+    if not scope.startswith(("moodle:", PRIVATE_PREFIX)) and personal_data(text or ""):
         return False
     try:
-        return MEDIA.put(f.get("fileurl") or "", tmp, doc_url=cache["doc_url"],
-                         scope=moodle_doc_scope(cache["cid"], text or ""), title=cache["title"],
-                         filename=f.get("filename") or "", timemodified=int(f.get("timemodified") or 0),
-                         max_bytes=MEDIA_MAX_BYTES)
+        return MEDIA.put(url, tmp, doc_url=doc_url, scope=scope, title=title, filename=filename,
+                         timemodified=int(stamp or 0), max_bytes=MEDIA_MAX_BYTES)
     except Exception as ex:  # noqa: BLE001 - Zwischenspeicher ist Beiwerk
         log.warning("Datei-Zwischenspeicher: %s", str(ex)[:120])
         return False
+
+
+def media_store_bytes(url: str, data: bytes, *, scope: str, filename: str, title: str, text: str = "",
+                      doc_url: str | None = None) -> bool:
+    """Wie media_store fuer Dateien, die schon im Speicher liegen (OC); Stand = Pruefsumme, unveraenderte Dateien
+    werden nicht neu geschrieben."""
+    import tempfile
+    import zlib
+    from .medien import MEDIA_EXT
+    if MEDIA is None or not data or not filename.lower().endswith(MEDIA_EXT):
+        return False
+    stamp = zlib.crc32(data)
+    if not media_missing(url, stamp):
+        return True
+    fd, tmp = tempfile.mkstemp(suffix=os.path.splitext(filename)[1], dir=str(MEDIA.cache_dir.parent))
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    if media_store(url, tmp, doc_url=doc_url or url, scope=scope, title=title, filename=filename, stamp=stamp,
+                   text=text):
+        return True
+    os.unlink(tmp)
+    return False
+
+
+def media_missing(url: str, stamp: int) -> bool:
+    """Datei sollte (noch) in den Zwischenspeicher?"""
+    return MEDIA is not None and not MEDIA.is_cached(url, int(stamp or 0))
+
+
+def _iso_ts(s: str) -> int:
+    try:
+        return int(dt.datetime.fromisoformat((s or "").replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
+def _cache_put(f: dict, tmp: str, cache: dict | None, text: str) -> bool:
+    """Geladene Moodle-Datei in den Zwischenspeicher verschieben (statt loeschen). -> verschoben?"""
+    if not cache:
+        return False
+    return media_store(f.get("fileurl") or "", tmp, doc_url=cache["doc_url"],
+                       scope=moodle_doc_scope(cache["cid"], text or ""), title=cache["title"],
+                       filename=f.get("filename") or "", stamp=int(f.get("timemodified") or 0), text=text)
 
 
 def _cache_missing(moodle, ctx, files: list[dict], max_file_mb: int, cache: dict, budget: int,

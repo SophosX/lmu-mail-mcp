@@ -597,6 +597,86 @@ def test_medien_files():
             assert pdf.exists() and "Liquorpunktion" in md.page_texts(pdf)[0]
 
 
+def test_drive_oc_media():
+    """Studi-Drive-Lauf mit nachgebildeter Google-API: PDF, Google-Folien und Bilddatei landen im Zwischenspeicher,
+    unveraenderte Dateien werden nicht erneut geladen; Bilddatei bekommt Bildtext; Listen mit Matrikelnummern nicht."""
+    import io
+    import urllib.request
+    from PIL import Image, ImageDraw
+    from lmu_mail_mcp import medien as md
+    from lmu_mail_mcp import wissen as wis
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        pdf = io.BytesIO()
+        Image.new("RGB", (600, 800), "white").save(pdf, "PDF")
+        jpg = io.BytesIO()
+        im = Image.new("RGB", (900, 400), "white")
+        ImageDraw.Draw(im).text((40, 150), "Glomerulum Bowman-Kapsel", fill="black", font_size=56)
+        im.save(jpg, "JPEG")
+        listing = {"files": [
+            {"id": "p1", "name": "Skript Niere.pdf", "mimeType": "application/pdf", "size": "2000",
+             "modifiedTime": "2026-01-02T10:00:00.000Z", "webViewLink": "https://drive.google.com/file/d/p1/view?usp=drivesdk"},
+            {"id": "s1", "name": "Folien Niere", "mimeType": "application/vnd.google-apps.presentation",
+             "modifiedTime": "2026-01-03T10:00:00.000Z",
+             "webViewLink": "https://docs.google.com/presentation/d/s1/edit?usp=drivesdk"},
+            {"id": "j1", "name": "Histo Niere.jpg", "mimeType": "image/jpeg", "size": "5000",
+             "modifiedTime": "2026-01-04T10:00:00.000Z", "webViewLink": "https://drive.google.com/file/d/j1/view?usp=drivesdk"},
+        ]}
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            u = req.full_url if hasattr(req, "full_url") else req
+            calls.append(u)
+            if "?q=" in u:
+                return io.BytesIO(json.dumps(listing).encode())
+            if "/p1?alt=media" in u:
+                return io.BytesIO(pdf.getvalue())
+            if "/j1?alt=media" in u:
+                return io.BytesIO(jpg.getvalue())
+            if "/s1/export?mimeType=text" in u:
+                return io.BytesIO("Folien Niere: Nephron, Glomerulum, Tubulus".encode())
+            if "/s1/export?mimeType=application%2Fpdf" in u:
+                return io.BytesIO(pdf.getvalue())
+            raise AssertionError(u)
+        saved = (urllib.request.urlopen, wis.google_key, wis.time.sleep, wis.MEDIA)
+        urllib.request.urlopen, wis.google_key, wis.time.sleep = fake_urlopen, (lambda: "k"), (lambda s: None)
+        wis.MEDIA = md.MedienDB(str(tmp / "m.db"), str(tmp / "cache"), str(tmp / "bilder"))
+        try:
+            wdb = WissenDB(str(tmp / "w.db"))
+            src = {"id": "studi-drive", "folder_id": "root", "max_files": 50}
+            wis.crawl_drive(wdb, src, log_fn=lambda m: None)
+            got = sorted(r["filename"] for r in wis.MEDIA.q("SELECT filename FROM files"))
+            assert got == ["Folien Niere.pdf", "Histo Niere.jpg", "Skript Niere.pdf"], got
+            n = len(calls)
+            wis.crawl_drive(wdb, src, log_fn=lambda m: None)          # unveraendert -> nur die Ordnerliste
+            assert len(calls) == n + 1, calls[n:]
+            # Bilddatei: Bild 1 = Seite 1, Bildtext im Index (scope public, Quelle medien:drive)
+            url = "https://drive.google.com/file/d/j1/view?usp=drivesdk"
+            row = wis.MEDIA.file(url)
+            wis.MEDIA.request(url)
+            row = wis.MEDIA.claim()
+            while row["url"] != url:
+                md.process_file(wis.MEDIA, wdb, row, tmp / "work")
+                row = wis.MEDIA.claim()
+            res = md.process_file(wis.MEDIA, wdb, row, tmp / "work")
+            f = wis.MEDIA.file(url)
+            imgs = json.loads(f["images"])
+            assert res["pages"] == 1 and len(imgs) == 1 and "Glomerulum" in imgs[0].get("text", ""), imgs
+            assert md.pdf_for(f) is not None and md.render_page(md.pdf_for(f), 1)[0][:2] == b"\xff\xd8"
+            d = wdb.get(url + md.MEDIA_SUFFIX)
+            assert d and d["scope"] == "public" and d["source"] == "medien:drive" and "Glomerulum" in d["text"]
+            # OC (Bytes, Pruefsumme als Stand) und Datenschutz
+            oc = "https://www.lmu-mecum.de/sites/default/files/info.pdf"
+            assert wis.media_store_bytes(oc, pdf.getvalue(), scope="oc", filename="info.pdf", title="Info")
+            assert wis.MEDIA.file(oc)["scope"] == "oc"
+            liste = "\n".join(f"{12345670 + i} Name{i}" for i in range(8))
+            assert not wis.media_store_bytes(oc + "x.pdf", pdf.getvalue(), scope="oc", filename="liste.pdf",
+                                             title="Liste", text=liste)
+            assert wis.MEDIA.file(oc + "x.pdf") is None
+        finally:
+            urllib.request.urlopen, wis.google_key, wis.time.sleep, wis.MEDIA = saved
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for name, fn in tests:

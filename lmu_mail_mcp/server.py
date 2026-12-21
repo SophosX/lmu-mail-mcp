@@ -114,7 +114,8 @@ lmu_suche (source 'Video (Transkript)').
 video_folien(cmid or url) lists the slides of a lecture video (detected slide changes with time, link and slide text);
 with folie=N or at='mm:ss' it returns that slide as an image you can look at - use it for figures, tables, imaging.
 
-IMAGES IN FILES: datei_bilder(url) shows pages of Moodle files (PDF, PowerPoint incl. old .ppt/.pps, Word) as images
+IMAGES IN FILES: datei_bilder(url) shows pages of Moodle, Studi-Drive and OC files (PDF, PowerPoint incl. old .ppt/.pps,
+Word, Google Docs/Slides, image files) as images
 (seite=N) and single embedded images (bild=N) with the text recognized in them - use it whenever a question is about
 a figure, diagram, table or image on a slide. All indexed Moodle courses are searchable for every user (not only
 their own); documents with other students' data stay with the course members.
@@ -516,7 +517,10 @@ class App:
             if h["scope"] == vd.SCOPE and self.cfg.enable_slides:
                 base, _, t = h["url"].partition("?t=")
                 x["slides"] = {"tool": "video_folien", "args": {"url": base, "at": t or "0s"}}
-            elif self.medien is not None and (h["kind"] == "dateiinhalt" or self.medien.has_media(h["url"])):
+            elif self.medien is not None and (h["kind"] == "dateiinhalt" or self.medien.has_media(h["url"]) or (
+                    h.get("source") == "studi-drive" and ((h.get("title") or "").lower().endswith(md.MEDIA_EXT) or
+                                                          re.search(r"docs\.google\.com/(document|presentation)/",
+                                                                    h["url"])))):
                 x["images"] = {"tool": "datei_bilder", "args": {"url": h["url"].split("#", 1)[0]}}
         except Exception:  # noqa: BLE001 - Hinweis ist Beiwerk
             pass
@@ -620,6 +624,8 @@ class App:
                 if path.lower().endswith(".pdf"):
                     ctype, name, data = c.download(path, wis.MAX_DOC_BYTES)
                     text, _ = ocm.extract_document(name or path, ctype, data)
+                    wis.media_store_bytes(url, data, scope="oc", filename=name or path.rsplit("/", 1)[-1],
+                                          title=row["title"], text=text or "")
                     return row["title"], text or "", "pdf"
                 r = c.get(path)
                 if r.status in (403, 404):
@@ -900,6 +906,13 @@ class App:
         Eingeschriebene."""
         m = self.medien
         u = md.norm_url(url)
+        fid = wis.drive_file_id(url) if "google.com" in url else None
+        if fid:                     # Studi-Drive: Link in beliebiger Form -> Adresse im Index
+            with self.wissen._lock:
+                hit = self.wissen.db.execute("SELECT url FROM docs WHERE source='studi-drive' AND url LIKE ? LIMIT 1",
+                                             (f"%{fid}%",)).fetchone()
+            if hit:
+                u = url = hit[0]
         allowed = set(self._wissen_scopes(ctx, [], kick=False))
         rows = m.files_for(u)
         doc = self.wissen.get(rows[0]["doc_url"]) if rows else (self.wissen.get(u) or self.wissen.get(url))
@@ -918,6 +931,9 @@ class App:
                 wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False,
                                         fetch_url=doc["url"], ocr_s=ocm.OCR_LIVE_S)
                 rows = m.files_for(doc["url"])
+        elif not rows:
+            self._media_fetch_live(ctx, doc)
+            rows = m.files_for(doc["url"])
         if not rows:
             return {"url": doc["url"], "title": doc["title"],
                     "error": "Die Datei liegt noch nicht im Zwischenspeicher - sie wird beim naechsten Indexlauf "
@@ -930,10 +946,10 @@ class App:
         if len(rows) > 1:
             res["files"] = [{"datei": i, "file": r["filename"]} for i, r in enumerate(rows, 1)]
         pdf = md.pdf_for(f)
-        if pdf is None:            # Office-Datei, Umwandlung steht noch aus -> vorziehen
+        if pdf is None:            # Office-/Bilddatei, Aufbereitung steht noch aus -> vorziehen
             m.request(f["url"])
-            res["status"] = "wird umgewandelt"
-            res["note"] = "Die Datei wird gerade in PDF umgewandelt (meist unter einer Minute) - bitte gleich erneut."
+            res["status"] = "wird aufbereitet"
+            res["note"] = "Die Datei wird gerade aufbereitet (meist unter einer Minute) - bitte gleich erneut aufrufen."
             return res, None
         images = json.loads(f["images"] or "[]") if f["status"] == "done" else []
         if f["status"] != "done":
@@ -969,6 +985,30 @@ class App:
                           **({"recognized_text": x["text"][:200]} if x.get("text") else {})} for x in images[:150]]
         res["hint"] = "Seite als Bild: datei_bilder(url, seite=N); einzelnes Bild: datei_bilder(url, bild=N)."
         return res, None
+
+    def _media_fetch_live(self, ctx: GrantCtx, doc) -> None:
+        """Studi-Drive-Datei (Google, oeffentlich) bzw. OC-Info-PDF (Tunnel der Person) jetzt in den Zwischenspeicher."""
+        import tempfile
+        from .kalender import OC_BASE
+        try:
+            if doc["source"] == "studi-drive":
+                limit = wis.MAX_DOC_BYTES * 4
+                name, _mt, data = wis.drive_fetch(doc["url"], limit=limit)
+                if not name.lower().endswith(md.MEDIA_EXT) or len(data) > limit:
+                    return
+                fd, tmp = tempfile.mkstemp(suffix=os.path.splitext(name)[1], dir=str(self.medien.cache_dir.parent))
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                if not wis.media_store(doc["url"], tmp, doc_url=doc["url"], scope="public", title=doc["title"],
+                                       filename=name, stamp=wis._iso_ts(doc["etag"] or ""), text=doc["text"] or ""):
+                    os.unlink(tmp)
+            elif doc["scope"] == "oc" and doc["url"].lower().endswith(".pdf") and doc["url"].startswith(OC_BASE):
+                path = doc["url"][len(OC_BASE):]
+                _ct, name, data = self.oc._run(ctx, lambda c: c.download(path, wis.MAX_DOC_BYTES))
+                wis.media_store_bytes(doc["url"], data, scope="oc", filename=name or path.rsplit("/", 1)[-1],
+                                      title=doc["title"], text=doc["text"] or "")
+        except Exception as ex:  # noqa: BLE001
+            log.warning("datei_bilder: %s nicht ladbar (%s)", doc["url"][:80], type(ex).__name__)
 
     # ------------------------------------------------------------------ Kursvideos (Transkripte)
     def _video_enabled(self) -> vd.VideoService:
@@ -2032,18 +2072,20 @@ class App:
 
         @mcp.tool(annotations=RO, structured_output=False)
         async def datei_bilder(
-            url: Annotated[str, Field(description="Moodle file or resource: file_url from moodle_course_contents, or "
-                                                  "a URL from lmu_suche/lmu_wissen_seite (mod/resource/view.php?id=...)")],
+            url: Annotated[str, Field(description="File or resource URL from lmu_suche/lmu_wissen_seite (Moodle "
+                                                  "mod/resource/view.php?id=..., Studi-Drive link, OC PDF) or file_url "
+                                                  "from moodle_course_contents")],
             seite: Annotated[int | None, Field(ge=1, description="Page (PDF/Word) or slide (PowerPoint) number: "
                                                                  "returns this page as an image plus its text")] = None,
             bild: Annotated[int | None, Field(ge=1, description="Number of an embedded image from the overview: "
                                                                 "returns this image")] = None,
             datei: Annotated[int, Field(ge=1, description="If the resource holds several files: which one")] = 1,
         ) -> Any:
-            """Images in Med.Moodle files (PDF, PowerPoint incl. old .ppt/.pps, Word, OpenDocument): a page or slide
-            as an image (figures, diagrams, tables, imaging) or a single embedded image, with the text recognized in
-            it. Without seite/bild: overview (pages with their headings, embedded images with recognized text). Works
-            for all indexed Moodle courses, not only the user's own."""
+            """Images in files from Med.Moodle, the Studi-Drive and OC info pages (PDF, PowerPoint incl. old
+            .ppt/.pps, Word, OpenDocument, Google Docs/Slides, image files): a page or slide as an image (figures,
+            diagrams, tables, imaging) or a single embedded image, with the text recognized in it. Without seite/bild:
+            overview (pages with their headings, embedded images with recognized text). Works for all indexed Moodle
+            courses, not only the user's own."""
             g, ctx, client_label = self._grant_ctx(SCOPE_READ)
             if self.medien is None:
                 raise ToolError("Bilder aus Dateien sind auf diesem Server abgeschaltet.")

@@ -38,7 +38,10 @@ SLIDES_DIR = "/var/lib/lmu-mail-mcp/video-folien"
 OCR_LANGS = "deu+eng"
 CONVERT_EXT = (".ppt", ".pps", ".pot", ".pptx", ".ppsx", ".potx", ".odp", ".doc", ".docx", ".odt", ".rtf")
 TEXTLESS_EXT = (".ppt", ".pps", ".pot", ".ppsx", ".potx", ".odp", ".doc", ".rtf")   # Text erst nach Umwandlung
-MEDIA_EXT = (".pdf",) + CONVERT_EXT
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".webp")   # Bilddateien: Bild selbst + Texterkennung
+MEDIA_EXT = (".pdf",) + CONVERT_EXT + IMAGE_EXT
+# Quelle des '#medien'-Eintrags je Bereich (Moodle: medien:<kurs>); prune laeuft je Quelle
+MEDIA_SOURCE = {"public": "medien:drive", "oc": "medien:oc"}
 MEDIA_SUFFIX = "#medien"
 MIN_IMG_PX = 120            # kleinere Bilder (Symbole, Aufzaehlungszeichen) weglassen
 MIN_IMG_AREA = 40_000
@@ -572,6 +575,19 @@ class MedienDB:
         return {"files": sum(st.values()), "by_status": st, "cache_gb": round(self.total_bytes() / 1e9, 2)}
 
 
+def image_to_pdf(src: Path) -> tuple[Path, "object"]:
+    """Bilddatei -> einseitige PDF daneben (Seitenansicht wie bei Dokumenten) + verkleinertes Bild (PIL)."""
+    from PIL import Image, ImageOps
+    with Image.open(src) as im:
+        im.seek(0)
+        img = ImageOps.exif_transpose(im).convert("RGB")
+    img.thumbnail((2400, 2400))
+    dest = src.with_suffix(".umgewandelt.pdf")
+    img.save(dest, "PDF", resolution=150.0)
+    os.chmod(dest, 0o600)
+    return dest, img
+
+
 def pdf_for(row) -> Path | None:
     """PDF-Fassung einer zwischengespeicherten Datei (PDF selbst oder Umwandlung), sonst None."""
     if not row or not row["path"]:
@@ -588,22 +604,31 @@ def pdf_for(row) -> Path | None:
 def process_file(db: MedienDB, wissen, row, work: str | Path, ocr_images: bool = True,
                  ocr_budget_s: float = 600) -> dict:
     """Umwandeln (Office), Bilder herausziehen, Text in Bildern lesen, Eintrag '#medien' in der Wissensbasis."""
-    from .wissen import PRIVATE_PREFIX, moodle_doc_scope
+    from .wissen import PRIVATE_PREFIX, moodle_doc_scope, personal_data
     src = Path(row["path"])
     if not src.exists():
         raise MediaError("Datei fehlt im Zwischenspeicher")
     ext = _ext(row["filename"] or src.name)
-    pdf = src if ext == ".pdf" else None
-    if pdf is None:
-        if ext not in CONVERT_EXT:
-            raise MediaError(f"Dateityp {ext} wird nicht ausgewertet")
-        pdf = to_pdf(src, work)
     imgdir = db.image_dir(row["url"])
     tmpdir = imgdir.with_name(imgdir.name + ".neu")
     shutil.rmtree(tmpdir, ignore_errors=True)
-    images, pages = extract_images(pdf, tmpdir)
+    if ext in IMAGE_EXT:            # Bilddatei: das Bild ist Seite 1 und Bild 1
+        pdf, img = image_to_pdf(src)
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        (tmpdir / "bild.jpg").write_bytes(jpeg_bytes(img, max_side=1600, quality=86))
+        images = [{"n": 1, "pages": [1], "w": img.width, "h": img.height, "path": "bild.jpg"}]
+        pages = 1
+        if ocr_images and img.width >= 200 and img.height >= 120:
+            images[0]["text"] = ocr(img, thorough=True)
+    else:
+        pdf = src if ext == ".pdf" else None
+        if pdf is None:
+            if ext not in CONVERT_EXT:
+                raise MediaError(f"Dateityp {ext} wird nicht ausgewertet")
+            pdf = to_pdf(src, work)
+        images, pages = extract_images(pdf, tmpdir)
     deadline = time.monotonic() + ocr_budget_s
-    if ocr_images:
+    if ocr_images and ext not in IMAGE_EXT:
         from PIL import Image
         for it in images:
             if time.monotonic() > deadline:
@@ -625,11 +650,20 @@ def process_file(db: MedienDB, wissen, row, work: str | Path, ocr_images: bool =
         parts.append("Text in Abbildungen (automatische Texterkennung):\n" + "\n".join(img_txt))
     murl = row["url"] + MEDIA_SUFFIX
     scope = row["scope"] or ""
-    if parts and wissen is not None and (scope.startswith("moodle:") or scope.startswith(PRIVATE_PREFIX)):
+    text = f"Inhalt der Datei {row['filename']} (aus der Datei gewonnen):\n" + "\n".join(parts)
+    moodle = scope.startswith("moodle:") or scope.startswith(PRIVATE_PREFIX)
+    if moodle:
         cid = int(scope.split(":", 1)[1])
-        text = f"Inhalt der Datei {row['filename']} (aus der Datei gewonnen):\n" + "\n".join(parts)
-        wissen.upsert(url=murl, scope=moodle_doc_scope(cid, text), source=f"medien:{cid}",
-                      title=f"{row['title'] or row['filename']} › {row['filename']} (Seiten/Bilder)", text=text,
+        scope, source = moodle_doc_scope(cid, text), f"medien:{cid}"
+    else:
+        source = MEDIA_SOURCE.get(scope)
+        if source and personal_data(text):       # Daten anderer Studierender: nicht fuer alle in den Index
+            source = None
+    title = row["title"] or row["filename"]
+    if row["filename"] and not title.endswith(row["filename"]):
+        title = f"{title} › {row['filename']}"
+    if parts and wissen is not None and source:
+        wissen.upsert(url=murl, scope=scope, source=source, title=f"{title} (Seiten/Bilder)", text=text,
                       kind="dateiinhalt", lastmod=str(row["timemodified"] or ""))
         parent = wissen.get(row["doc_url"] or "")
         if parent and parent["modified"]:
