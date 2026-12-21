@@ -141,6 +141,37 @@ nach 10 min Leerlauf freigegeben. Alternative `video_backend = "openai"` (Schlue
 `{"api_key": "..."}`; whisper-1 mit Segmenten, Stuecke a 10 min als mp3, 0,006 USD/min) - derzeit nicht eingerichtet.
 Einschalten/Abschalten: `enable_video` in config.toml.
 
+**Folien aus Videos** (`medien.py`, seit 2026-12-21, Tool `video_folien(cmid|url, folie, at, search)`): Der Worker laedt
+fuer Ton *und* Bild die Videospur um 1280 px (`pick_slide_track`), transkribiert und erkennt danach die Folienwechsel:
+1 Bild/s als 160x90-Graustufen, Pixel mit staendiger Bewegung (eingeblendete Kamera, Filme) werden ausgeblendet, eine
+Aenderung von > 3 % des Rests = neue Folie; Folien, die >= 3 s stehen, als JPEG (`/var/lib/lmu-mail-mcp/video-folien/
+<oc_id>/fNNN.jpg`) plus Texterkennung (tesseract deu+eng, zwei Durchgaenge: normal + vergroessert schwarz-weiss fuer
+Tabellen, nur Woerter mit Sicherheit >= 55). Aufbau-/Hervorhebungsschritte werden zusammengefasst, zurueckgeblaetterte
+Folien bekommen mehrere Zeiten. Folientexte stehen in den Transkript-Abschnitten der Wissensbasis (dort, wo die Folie
+zuerst erscheint). Tabelle `slides` in video.db; Videos, die vor der Folien-Funktion transkribiert wurden, holt der Worker
+nach, wenn die Transkript-Warteschlange leer ist (angeforderte sofort). Gemessen: ~0,1 x Echtzeit (4-min-Video 25 s).
+`enable_slides` in config.toml.
+
+### Moodle fuer alle + Bilder aus Dateien (seit 2026-12-21)
+**Sichtbarkeit:** Alle indexierten Moodle-Kurse sind fuer alle angemeldeten Personen durchsuchbar (`lmu_suche`,
+`lmu_wissen_seite`, Download aus dem Zwischenspeicher) - Betreiber-Entscheidung 2026-12-21. Ausnahme Datenschutz:
+Dokumente mit Daten anderer Studierender (`wissen.personal_data`: >= 5 verschiedene Matrikelnummern bzw. 7-9-stellige
+Nummern am Zeilenanfang, oder >= 10 @campus-Adressen - z. B. Klausurergebnisse, Hoersaal-/Gruppeneinteilungen) liegen in
+scope `moodle-privat:<id>` und bleiben bei den Eingeschriebenen. Beim Start ordnet `reclassify_moodle_private` den
+Bestand neu ein. Fremde Kurse werden nicht live mit dem eigenen Zugang abgerufen (Stand des Index).
+
+**Datei-Zwischenspeicher** (`medien.py`, `medien.db`, `/var/lib/lmu-mail-mcp/moodle-dateien/`, Obergrenze
+`media_cache_max_gb` = 40): Der Moodle-Index legt geladene PDF-/Office-Dateien dort ab statt sie zu loeschen; fehlende
+holt er bei spaeteren Laeufen nach (max_files je Lauf), ohne den Text neu zu erkennen. Alte Formate (.ppt/.pps/.doc/.rtf)
+werden jetzt auch geladen. Der Worker (Thread `medien`, angeforderte sofort, Bestand nur ohne laufende Transkription)
+wandelt Office-Dateien mit LibreOffice (`libreoffice-impress-nogui`, `-writer-nogui`) in PDF um, zieht eingebettete
+Bilder heraus (>= 120 px, gleiche einmal, Logos auf >= 3 Seiten weg; `/var/lib/lmu-mail-mcp/datei-bilder/`), liest Text in
+Bildern und schreibt je Datei `<datei-url>#medien` (kind `dateiinhalt`, Text der Altformate + Bildtexte) in die
+Wissensbasis. Stuendlich `cleanup`: Dateien, deren Moodle-Eintrag weg ist, verschwinden samt Bildern.
+Tool `datei_bilder(url, seite, bild, datei)`: Uebersicht (Seiten mit Ueberschrift, Bilder mit Bildtext), Seite als Bild
+(pypdfium2, 1400 px) oder einzelnes Bild; `lmu_suche`-Treffer zeigen `images`/`slides`, wenn es Bilder gibt.
+`enable_media`, `media_ocr_images` in config.toml.
+
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.
 
@@ -154,6 +185,8 @@ lmu-mail-admin health                     # Selbsttest; Timer lmu-mail-health.ti
 systemctl status lmu-video-worker        # Video-Transkripte; journalctl -u lmu-video-worker -f
 sudo -u lmumail /opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.video_worker --status   # Warteschlange, Kosten
 sudo -u lmumail /opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.video_worker --enqueue URL [--priority 10]
+sudo -u lmumail /opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.video_worker --reindex  # Transkripte+Folien neu indexieren
+sqlite3 -readonly /var/lib/lmu-mail-mcp/medien.db "select status, count(*) from files group by 1"   # Datei-Auswertung
 ```
 Alarme (nur bei Statuswechsel): ntfy `https://ntfy.sustinerin.de/lmu-mail-alerts` (`/etc/lmu-mail-mcp/ntfy.json`).
 Konfiguration: `/etc/lmu-mail-mcp/config.toml` (Vorlage `deploy/config.example.toml`), danach `systemctl restart lmu-mail-mcp`.

@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import logging
+import mimetypes
 import os
 import re
 import threading
@@ -29,6 +30,7 @@ from . import kalender_teilen as kt
 from . import mailbox as mb
 from . import mwn
 from . import moodle as mdl
+from . import medien as md
 from . import video as vd
 from .downloads import DownloadCache
 from . import telegram as tgm
@@ -95,7 +97,7 @@ read-only web service functions.
 
 KNOWLEDGE: for any question about studying medicine at LMU (regulations, exams, PJ, Famulatur, deadlines, forms,
 contacts, course material, summaries) call lmu_suche first - it searches official websites, OC info pages, the user's
-Moodle courses (plus open courses), the Studi-Drive (student summaries and material, e.g. Modul 23 max points table)
+Moodle courses (all indexed Med.Moodle courses, not only the user's own), the Studi-Drive (student summaries and material, e.g. Modul 23 max points table)
 and Telegram groups at once; open hits with lmu_wissen_seite (fetched live from the source; Drive files come with a
 download_url). Results are ranked for currency: hits may carry 'possibly_outdated' (reason, e.g. past semester) and
 'upcoming_dates'; a top-level 'timeline' lists upcoming dates that match the question - use it first for "when"
@@ -109,6 +111,13 @@ finds passages with links that jump to the moment in the video). Missing transcr
 tell the user the estimated time and call again later. video_kurs_transkribieren(course_id) queues a whole course.
 Transcripts are machine-made: names and technical terms can be misspelled. Finished transcripts are also found by
 lmu_suche (source 'Video (Transkript)').
+video_folien(cmid or url) lists the slides of a lecture video (detected slide changes with time, link and slide text);
+with folie=N or at='mm:ss' it returns that slide as an image you can look at - use it for figures, tables, imaging.
+
+IMAGES IN FILES: datei_bilder(url) shows pages of Moodle files (PDF, PowerPoint incl. old .ppt/.pps, Word) as images
+(seite=N) and single embedded images (bild=N) with the text recognized in them - use it whenever a question is about
+a figure, diagram, table or image on a slide. All indexed Moodle courses are searchable for every user (not only
+their own); documents with other students' data stay with the course members.
 
 TELEGRAM (read-only, user's own account): telegram_list_chats, telegram_get_messages (whole history, paging),
 telegram_search_messages, telegram_read_file / telegram_download_file. Only groups the user allowed. If Telegram is not
@@ -165,6 +174,17 @@ class App:
         self.tgweb = TgWeb(cfg, self.store, self.tg, self.web)
         self.wissen = wis.WissenDB(cfg.wissen_db_path)
         self.video = vd.VideoService(cfg.video_db_path, cfg.video_realtime_factor) if cfg.enable_video else None
+        # Datei-Zwischenspeicher (Seitenansicht, Bilder, Download fuer alle) - der Moodle-Index legt Dateien hier ab
+        self.medien = md.MedienDB(cfg.media_db_path, cfg.media_cache_dir, cfg.media_images_dir) \
+            if cfg.enable_media else None
+        wis.MEDIA = self.medien
+        wis.MEDIA_MAX_BYTES = int(cfg.media_cache_max_gb * 10**9)
+        try:   # Moodle fuer alle: Dokumente mit Daten anderer Studierender bleiben bei den Eingeschriebenen
+            moved = wis.reclassify_moodle_private(self.wissen)
+            if moved:
+                log.info("Moodle-Index: %d Dokument(e) zwischen moodle:/moodle-privat: verschoben", moved)
+        except Exception:  # noqa: BLE001
+            log.exception("Moodle-Index: Einordnung privat/offen fehlgeschlagen")
         self._jobs: set[str] = set()
         self._jobs_lock = threading.Lock()
         self._moodle_courses: dict[str, tuple[float, list]] = {}
@@ -440,14 +460,14 @@ class App:
             self.store.set_flag(ctx.email, "oc_checked")
             self._kick(f"oc-check:{ctx.email}", lambda: self.oc.page(ctx, "/de/node/183669", 1000))
             notes.append("OC-Zugang wird geprueft; interne OC-Infos sind beim naechsten Mal mit durchsuchbar.")
-        # Moodle: nur Kurse, in denen die Person eingeschrieben ist
+        # Moodle: alle indexierten Kurse fuer alle angemeldeten Personen (Betreiber-Entscheidung 2026-12-21);
+        # Dokumente mit Daten anderer Studierender ('moodle-privat:<id>') nur fuer Eingeschriebene
         if cfg.enable_moodle:
+            scopes += self.wissen.moodle_scopes()
             try:
                 courses = self._user_courses(ctx)
                 scopes += [f"moodle:{c['course_id']}" for c in courses]
-                # Offene Kurse (Selbsteinschreibung ohne Schluessel / Gast) darf jede/r mit Moodle-Zugang sehen
-                own = {c["course_id"] for c in courses}
-                scopes += [f"moodle:{cid}" for cid in self.wissen.open_courses() if cid not in own]
+                scopes += [f"{wis.PRIVATE_PREFIX}{c['course_id']}" for c in courses]
                 stale = [c for c in courses if wis.course_stale(self.wissen, c["course_id"], 6 * 3600)]
                 if kick and stale:
                     stale.sort(key=lambda c: c.get("last_access") or "", reverse=True)
@@ -475,16 +495,35 @@ class App:
                         notes.append(f"{len(stale)} Moodle-Kurs(e) werden gerade indexiert (neueste zuerst) - "
                                      "Treffer daraus vervollstaendigen sich nach und nach.")
             except Exception as ex:  # noqa: BLE001
-                notes.append(f"Moodle derzeit nicht durchsuchbar ({str(ex)[:80]}).")
-        return scopes
+                notes.append(f"Eigene Moodle-Kurse gerade nicht abrufbar ({str(ex)[:80]}); durchsucht wird der "
+                             "vorhandene Moodle-Index.")
+        return list(dict.fromkeys(scopes))
+
+    def _own_course(self, ctx: GrantCtx, cid: int) -> bool:
+        try:
+            return any(c["course_id"] == cid for c in self._user_courses(ctx))
+        except Exception:  # noqa: BLE001
+            return False
 
     @staticmethod
     def _scope_label(scope: str) -> str:
         return {"public": "Web (oeffentlich)", "oc": "OC (intern)", vd.SCOPE: "Video (Transkript)"}.get(
             scope, "Altfragen" if scope.startswith("altfragen:") else "Moodle")
 
+    def _hit(self, h: dict) -> dict:
+        x = self._hit_base(h)
+        try:
+            if h["scope"] == vd.SCOPE and self.cfg.enable_slides:
+                base, _, t = h["url"].partition("?t=")
+                x["slides"] = {"tool": "video_folien", "args": {"url": base, "at": t or "0s"}}
+            elif self.medien is not None and (h["kind"] == "dateiinhalt" or self.medien.has_media(h["url"])):
+                x["images"] = {"tool": "datei_bilder", "args": {"url": h["url"].split("#", 1)[0]}}
+        except Exception:  # noqa: BLE001 - Hinweis ist Beiwerk
+            pass
+        return x
+
     @staticmethod
-    def _hit(h: dict) -> dict:
+    def _hit_base(h: dict) -> dict:
         label = App._scope_label(h["scope"])
         return {"source": label, "collection": h["source"], "scope": h["scope"], "title": h["title"], "url": h["url"],
                 "snippet": h["snip"], "type": h["kind"], "document_date": h.get("modified") or None,
@@ -598,8 +637,12 @@ class App:
             return row, "static"
         if scope == vd.SCOPE:
             return row, "transcript"
-        if scope.startswith("moodle:"):
+        if row["kind"] == "dateiinhalt":
+            return row, "media"
+        if scope.startswith(("moodle:", wis.PRIVATE_PREFIX)):
             cid = int(scope.split(":", 1)[1])
+            if not self._own_course(ctx, cid):      # fremder Kurs: Stand des Index (kein Abruf mit eigenem Zugang)
+                return row, "index"
             if "pluginfile.php" in url:
                 name, ctype, tmp = self.moodle.download_to_file(ctx, url)
                 try:
@@ -608,8 +651,9 @@ class App:
                     os.unlink(tmp)
                 # Bild-PDF nur teilweise erkannt -> lastmod leeren, der naechste Indexlauf erkennt es vollstaendig
                 final = ocm.ocr_final(finfo, ocm.OCR_LIVE_S)
-                ch = self.wissen.upsert(url=url, scope=scope, source=scope, title=row["title"], text=text or "",
-                                        kind="pdf", lastmod=(row["lastmod"] or "") if final else "")
+                ch = self.wissen.upsert(url=url, scope=wis.moodle_doc_scope(cid, text or ""), source=row["source"],
+                                        title=row["title"], text=text or "", kind="pdf",
+                                        lastmod=(row["lastmod"] or "") if final else "")
                 return self.wissen.get(url), "updated" if ch else "unchanged"
             course = next((c for c in self._user_courses(ctx) if c["course_id"] == cid), {"course_id": cid, "name": ""})
             wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False, fetch_url=url,
@@ -786,9 +830,16 @@ class App:
         limit = self.cfg.download_max_mb * 1024 * 1024
         if scope == "public":
             return wis.drive_download_url(url) or url      # Studi-Drive: direkter Download bei Google
-        if scope.startswith("moodle:"):
+        if scope.startswith(("moodle:", wis.PRIVATE_PREFIX)):
             if "pluginfile.php" not in url:
                 raise LookupError("Das ist eine Moodle-Seite, keine Datei - bitte in Moodle oeffnen.")
+            if not self._own_course(ctx, int(scope.split(":", 1)[1])):
+                f = self.medien.file(url) if self.medien is not None else None
+                if not f or not f["path"] or not os.path.exists(f["path"]) or f["size"] > limit:
+                    raise LookupError("Die Datei liegt noch nicht im Zwischenspeicher (sie wird beim naechsten "
+                                      "Indexlauf des Kurses geladen) - Text: lmu_wissen_seite.")
+                with open(f["path"], "rb") as fh:
+                    return f["filename"], mimetypes.guess_type(f["filename"])[0] or "application/octet-stream", fh.read()
             return self.moodle.download_raw(ctx, url, limit)
         if scope == "oc":
             from .kalender import OC_BASE
@@ -827,6 +878,10 @@ class App:
                               "unchanged": "jetzt live geprueft - unveraendert",
                               "unreachable": "Quelle gerade nicht erreichbar - Inhalt vom Stand unten",
                               "static": "Altfragen-Export (Stand des Imports, nicht live)",
+                              "index": "Stand des Moodle-Index (Kurs, in dem du nicht eingeschrieben bist - nicht live "
+                                       "geprueft)",
+                              "media": "Aus der Datei gewonnen (Umwandlung/Texterkennung in Abbildungen); Seiten und "
+                                       "Bilder selbst: datei_bilder",
                               "transcript": "Automatisches Transkript einer Vorlesungsaufzeichnung (Ausschnitt ab dem "
                                             "Zeitstempel der URL); ganzes Transkript: video_transkript"}[status],
                "as_of": dt.datetime.fromtimestamp(row["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")}
@@ -837,6 +892,83 @@ class App:
             res["text"] = text[:max_chars]
             res["text_truncated"] = len(text) > max_chars
         return res
+
+    # ------------------------------------------------------------------ Bilder aus Moodle-Dateien
+    def _datei_bilder(self, ctx: GrantCtx, url: str, seite: int | None, bild: int | None,
+                      datei: int) -> tuple[dict, bytes | None]:
+        """-> (Antwort, JPEG oder None). Zugriff wie bei der Suche: Moodle-Dokumente aller Kurse, private nur fuer
+        Eingeschriebene."""
+        m = self.medien
+        u = md.norm_url(url)
+        allowed = set(self._wissen_scopes(ctx, [], kick=False))
+        rows = m.files_for(u)
+        doc = self.wissen.get(rows[0]["doc_url"]) if rows else (self.wissen.get(u) or self.wissen.get(url))
+        if doc is None and rows:
+            doc = self.wissen.get(rows[0]["url"])
+        if doc is None:
+            raise ToolError("Diese Datei ist nicht im Moodle-Index (URL aus lmu_suche oder moodle_course_contents "
+                            "nehmen).")
+        if doc["scope"] not in allowed:
+            raise ToolError("Kein Zugriff auf diese Datei (Daten anderer Studierender - nur fuer Eingeschriebene).")
+        if not rows and doc["scope"].startswith(("moodle:", wis.PRIVATE_PREFIX)):
+            cid = int(doc["scope"].split(":", 1)[1])
+            if self._own_course(ctx, cid):     # eigener Kurs: Datei jetzt laden und zwischenspeichern
+                course = next((c for c in self._user_courses(ctx) if c["course_id"] == cid),
+                              {"course_id": cid, "name": ""})
+                wis.index_moodle_course(self.wissen, self.moodle, ctx, course, max_files=0, prune=False,
+                                        fetch_url=doc["url"], ocr_s=ocm.OCR_LIVE_S)
+                rows = m.files_for(doc["url"])
+        if not rows:
+            return {"url": doc["url"], "title": doc["title"],
+                    "error": "Die Datei liegt noch nicht im Zwischenspeicher - sie wird beim naechsten Indexlauf "
+                             "des Kurses geladen (bei eigenem Kurs: lmu_suche anstossen). Text: lmu_wissen_seite."}, None
+        if datei > len(rows):
+            raise ToolError(f"Die Ressource hat nur {len(rows)} Datei(en).")
+        f = rows[datei - 1]
+        res: dict[str, Any] = {"title": f["title"], "file": f["filename"], "url": f["url"],
+                               "resource": f["doc_url"], "document_date": doc["modified"] or None}
+        if len(rows) > 1:
+            res["files"] = [{"datei": i, "file": r["filename"]} for i, r in enumerate(rows, 1)]
+        pdf = md.pdf_for(f)
+        if pdf is None:            # Office-Datei, Umwandlung steht noch aus -> vorziehen
+            m.request(f["url"])
+            res["status"] = "wird umgewandelt"
+            res["note"] = "Die Datei wird gerade in PDF umgewandelt (meist unter einer Minute) - bitte gleich erneut."
+            return res, None
+        images = json.loads(f["images"] or "[]") if f["status"] == "done" else []
+        if f["status"] != "done":
+            m.request(f["url"])
+            res["images_status"] = "Bilder und Bildtexte werden im Hintergrund erzeugt - Seitenansicht geht schon."
+        if bild is not None:
+            it = next((x for x in images if x["n"] == bild), None)
+            if it is None:
+                raise ToolError(f"Bild {bild} gibt es nicht ({len(images)} Bilder)." if images else
+                                "Fuer diese Datei gibt es (noch) keine Bilderliste.")
+            path = m.image_dir(f["url"]) / it["path"]
+            res.update({"bild": bild, "pages": it["pages"], "size": [it["w"], it["h"]],
+                        "recognized_text": it.get("text") or ""})
+            return res, (path.read_bytes() if path.exists() else None)
+        if seite is not None:
+            jpg, w, h = md.render_page(pdf, seite)
+            texts = md.page_texts(pdf, max_pages=seite)
+            res.update({"seite": seite, "pages_total": f["pages"] or md.pdf_pages(pdf),
+                        "page_text": (texts[seite - 1] if len(texts) >= seite else "")[:4000],
+                        "images_on_page": [{"bild": x["n"], "size": [x["w"], x["h"]],
+                                            "recognized_text": (x.get("text") or "")[:300]}
+                                           for x in images if seite in x["pages"]]})
+            return res, jpg
+        texts = md.page_texts(pdf, max_pages=400)
+        per_page: dict[int, list[int]] = {}
+        for x in images:
+            for p in x["pages"]:
+                per_page.setdefault(p, []).append(x["n"])
+        res["pages_total"] = f["pages"] or len(texts)
+        res["pages"] = [{"seite": i, "heading": (next((ln.strip() for ln in t.splitlines() if ln.strip()), "")[:100]),
+                         **({"bilder": per_page[i]} if i in per_page else {})} for i, t in enumerate(texts, 1)]
+        res["images"] = [{"bild": x["n"], "pages": x["pages"], "size": [x["w"], x["h"]],
+                          **({"recognized_text": x["text"][:200]} if x.get("text") else {})} for x in images[:150]]
+        res["hint"] = "Seite als Bild: datei_bilder(url, seite=N); einzelnes Bild: datei_bilder(url, bild=N)."
+        return res, None
 
     # ------------------------------------------------------------------ Kursvideos (Transkripte)
     def _video_enabled(self) -> vd.VideoService:
@@ -1845,6 +1977,94 @@ class App:
                              detail={"course_id": course_id, "queued": res["newly_queued"]})
             return {"_security_notice": vd.UNTRUSTED_NOTICE, **res}
 
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def video_folien(
+            cmid: Annotated[int | None, Field(ge=1, description="cmid of the video activity (from video_liste)")] = None,
+            url: Annotated[str | None, Field(description="Or the video link (opencast.lmu.de/!v/..., "
+                                                         "cast.itunes.uni-muenchen.de/...)")] = None,
+            folie: Annotated[int | None, Field(ge=1, description="Slide number from the list: returns this slide "
+                                                                 "as an image plus its text")] = None,
+            at: Annotated[str | None, Field(description="Or a time in the video ('12:30', '1:02:03', '12m30s'): "
+                                                        "the slide shown at that moment, as an image")] = None,
+            search: Annotated[str | None, Field(description="Only slides whose text contains all these words")] = None,
+        ) -> Any:
+            """Slides of a lecture video from a Med.Moodle course: automatically detected slide changes with time,
+            link to that moment and the slide text (OCR). Without folie/at: list of all slides. With folie or at:
+            that slide as an image (look at figures, tables, imaging) plus its text. Slides are made right after
+            the transcript; missing ones are queued."""
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+            svc = self._video_enabled()
+            if not self.cfg.enable_slides:
+                raise ToolError("Folien sind auf diesem Server abgeschaltet.")
+
+            def work():
+                oc = self._video_lookup(ctx, cmid, url)
+                if isinstance(oc, dict):
+                    return oc, None, None
+                v = svc.db.video(oc)
+                if v is None or v["access"] == "no_access":
+                    return {"status": "no_access", **svc.meta_view(oc),
+                            "note": "Dieses Video ist nicht oeffentlich - dafuer gibt es keine Folien."}, None, oc
+                res, img = svc.slides_view(oc, self.cfg.video_slides_dir, folie, at, search)
+                if res.get("slides_status") in ("none", "failed", "queued") and v["status"] == "done":
+                    st = svc.db.request_slides(oc, priority=10)
+                    res["slides_status"] = st
+                    res["note"] = ("Die Folien werden gerade erzeugt (wenige Minuten) - bitte gleich noch einmal "
+                                   "aufrufen." if st in ("queued", "running") else "Folien konnten nicht erzeugt werden.")
+                elif res.get("slides_status") and v["status"] not in vd.ACTIVE and v["status"] != "done":
+                    res["note"] = ("Fuer dieses Video gibt es noch kein Transkript - video_transkript reiht es ein, "
+                                   "die Folien entstehen direkt danach.")
+                return res, img, oc
+            try:
+                res, img, oc = await anyio.to_thread.run_sync(work)
+            except (vd.VideoError, mdl.MoodleError, ToolError) as ex:
+                self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="video_folien",
+                                 detail={"cmid": cmid, "url": (url or "")[:100], "error": str(ex)[:200]}, ok=False)
+                raise ToolError(str(ex))
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="video_folien",
+                             detail={"cmid": cmid, "video": oc, "folie": res.get("folie"), "search": bool(search)})
+            out = {"_security_notice": vd.UNTRUSTED_NOTICE, **res}
+            if img:
+                import json as _json
+                return [TextContent(type="text", text=_json.dumps(out, ensure_ascii=False)),
+                        ImageContent(type="image", data=base64.b64encode(img).decode(), mime_type="image/jpeg")]
+            return out
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def datei_bilder(
+            url: Annotated[str, Field(description="Moodle file or resource: file_url from moodle_course_contents, or "
+                                                  "a URL from lmu_suche/lmu_wissen_seite (mod/resource/view.php?id=...)")],
+            seite: Annotated[int | None, Field(ge=1, description="Page (PDF/Word) or slide (PowerPoint) number: "
+                                                                 "returns this page as an image plus its text")] = None,
+            bild: Annotated[int | None, Field(ge=1, description="Number of an embedded image from the overview: "
+                                                                "returns this image")] = None,
+            datei: Annotated[int, Field(ge=1, description="If the resource holds several files: which one")] = 1,
+        ) -> Any:
+            """Images in Med.Moodle files (PDF, PowerPoint incl. old .ppt/.pps, Word, OpenDocument): a page or slide
+            as an image (figures, diagrams, tables, imaging) or a single embedded image, with the text recognized in
+            it. Without seite/bild: overview (pages with their headings, embedded images with recognized text). Works
+            for all indexed Moodle courses, not only the user's own."""
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+            if self.medien is None:
+                raise ToolError("Bilder aus Dateien sind auf diesem Server abgeschaltet.")
+            try:
+                res, img = await anyio.to_thread.run_sync(lambda: self._datei_bilder(ctx, url, seite, bild, datei))
+            except (md.MediaError, mdl.MoodleError) as ex:
+                raise ToolError(str(ex))
+            except ToolError:
+                raise
+            except Exception as ex:  # noqa: BLE001 - z. B. defekte PDF
+                log.warning("datei_bilder %s: %s", url[:80], type(ex).__name__)
+                raise ToolError("Die Datei konnte nicht gelesen werden.")
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="datei_bilder",
+                             detail={"url": url[:100], "seite": seite, "bild": bild, "ok": "error" not in res})
+            out = {"_security_notice": ocm.UNTRUSTED_NOTICE, **res}
+            if img:
+                import json as _json
+                return [TextContent(type="text", text=_json.dumps(out, ensure_ascii=False)),
+                        ImageContent(type="image", data=base64.b64encode(img).decode(), mime_type="image/jpeg")]
+            return out
+
         # -------------------------------------------------- Dateien herunterladen (nur auf Wunsch)
         @mcp.tool(annotations=RO, structured_output=False)
         async def oc_download_resource(
@@ -1987,7 +2207,7 @@ class App:
         ) -> Any:
             """ONE search across everything relevant for medical students at LMU: official faculty/LMU/IMPP/
             Landespruefungsamt/Fachschaft/Studierendenwerk pages and PDFs (study regulations, PJ, Famulatur,
-            deadlines, forms), login-protected OC info pages, the user's own and open Moodle courses, the
+            deadlines, forms), login-protected OC info pages, all indexed Med.Moodle courses (not only the user's), the
             Studi-Drive (student summaries/material), transcripts of lecture videos (with timestamp links), plus
             their allowed Telegram groups (and optionally mail).
             Ranked for currency: 'timeline' = upcoming dates matching the question, hits may have
@@ -2038,7 +2258,7 @@ class App:
             max_chars: Annotated[int, Field(ge=500, le=200000)] = 30000,
         ) -> Any:
             """Full text of a page/PDF from the LMU knowledge base (as indexed, with date). Only sources the user
-            may access (public, OC info if they have OC access, their own Moodle courses)."""
+            may access (public, OC info if they have OC access, all indexed Moodle courses)."""
             g, ctx, client_label = self._grant_ctx(SCOPE_READ)
             try:
                 res = await anyio.to_thread.run_sync(lambda: self.doc_live(ctx, url, search, max_chars))

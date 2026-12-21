@@ -36,6 +36,16 @@ SOURCES_PATH = Path(__file__).resolve().parent.parent / "deploy" / "wissen_quell
 UA = "LMU-Bruecke-Wissen/1.0 (+https://lmu-mail.alexanderfesl.com; Wissenssuche fuer Medizinstudierende)"
 MAX_TEXT = 300_000
 MAX_DOC_BYTES = 25 * 1024 * 1024
+# Moodle ist seit 2026-12-21 fuer alle angemeldeten Personen durchsuchbar (Betreiber-Entscheidung). Ausnahme:
+# Dokumente mit Daten anderer Studierender (Matrikelnummer-/Mail-Listen, z. B. Klausurergebnisse, Hoersaal- oder
+# Gruppeneinteilungen) liegen in 'moodle-privat:<id>' und bleiben bei den Eingeschriebenen des Kurses.
+PRIVATE_PREFIX = "moodle-privat:"
+_MATRIKEL = re.compile(r"(?<![\d.,/-])0?1\d{7}(?![\d.,/-])")
+_ROW_ID = re.compile(r"^\s*\d{7,9}\b", re.M)
+_CAMPUS_MAIL = re.compile(r"[\w.+-]+@campus\.lmu\.de", re.I)
+# Datei-Zwischenspeicher (medien.MedienDB; setzt die App): Moodle-Dateien fuer Seitenansicht/Bilder/Download
+MEDIA = None
+MEDIA_MAX_BYTES = 40 * 10**9
 PDF_HOSTS = ("cms-cdn.lmu.de",)
 PDF_PATH_OK = ("/media/",)   # alle LMU-CDN-PDFs, die von erlaubten Seiten verlinkt sind (z. B. MeCuM+-Downloads)
 SKIP_EXT = (".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".mp4", ".mp3", ".zip", ".css", ".js",
@@ -166,6 +176,16 @@ class WissenDB:
     def open_courses(self) -> list[int]:
         with self._lock:
             return [r[0] for r in self.db.execute("SELECT cid FROM moodle_courses WHERE open=1")]
+
+    def moodle_scopes(self, max_age_s: float = 300) -> list[str]:
+        """Alle indexierten Moodle-Kurse (scope 'moodle:<id>'), 5 min zwischengespeichert."""
+        cache = getattr(self, "_moodle_scopes", None)
+        if cache and time.time() - cache[0] < max_age_s:
+            return cache[1]
+        with self._lock:
+            rows = [r[0] for r in self.db.execute("SELECT DISTINCT scope FROM docs WHERE scope GLOB 'moodle:*'")]
+        self._moodle_scopes = (time.time(), rows)
+        return rows
 
     def course_info(self, cid: int) -> dict | None:
         with self._lock:
@@ -894,24 +914,107 @@ def index_oc(db: WissenDB, oc_service, ctx, *, max_docs: int = 300, chunk: int =
     return {"stored": stored, "changed": changed}
 
 
+def personal_data(text: str) -> bool:
+    """Enthaelt der Text Daten anderer Studierender? (>= 5 verschiedene Matrikelnummern bzw. 7-9-stellige Nummern am
+    Zeilenanfang, oder >= 10 verschiedene @campus-Adressen; wiederkehrende Kennungen in Fusszeilen zaehlen einmal)"""
+    if not text:
+        return False
+    return (len(set(_MATRIKEL.findall(text))) >= 5 or len({m.strip() for m in _ROW_ID.findall(text)}) >= 5
+            or len({m.lower() for m in _CAMPUS_MAIL.findall(text)}) >= 10)
+
+
+def moodle_doc_scope(cid: int, text: str) -> str:
+    return f"{PRIVATE_PREFIX}{cid}" if personal_data(text) else f"moodle:{cid}"
+
+
+def reclassify_moodle_private(db: WissenDB) -> int:
+    """Bestehende Moodle-Dokumente nach personal_data() auf moodle:/moodle-privat: verteilen. -> Anzahl Aenderungen"""
+    with db._lock:
+        rows = db.db.execute("SELECT id, scope, text FROM docs WHERE scope GLOB 'moodle:*' "
+                             "OR scope GLOB 'moodle-privat:*'").fetchall()
+    moves = []
+    for r in rows:
+        cid = int(r["scope"].split(":", 1)[1])
+        want = moodle_doc_scope(cid, r["text"] or "")
+        if want != r["scope"]:
+            moves.append((want, r["id"]))
+    if moves:
+        with db._lock:
+            db.db.executemany("UPDATE docs SET scope=? WHERE id=?", moves)
+        db._moodle_scopes = None
+    return len(moves)
+
+
+_TEXTLESS = (".ppt", ".pps", ".pot", ".ppsx", ".potx", ".odp", ".doc", ".rtf")   # Text erst nach Umwandlung
+
+
 def _indexable_file(f: dict) -> bool:
-    return (f.get("filename") or "").lower().endswith((".pdf", ".docx", ".pptx", ".odt", ".txt"))
+    return (f.get("filename") or "").lower().endswith((".pdf", ".docx", ".pptx", ".odt", ".txt") + _TEXTLESS)
 
 
-def _moodle_file_text(moodle, ctx, f: dict, max_file_mb: int, ocr_s: float = 0) -> tuple[str | None, bool]:
+def _cache_put(f: dict, tmp: str, cache: dict | None, text: str) -> bool:
+    """Geladene Moodle-Datei in den Zwischenspeicher verschieben (statt loeschen). -> verschoben?"""
+    from .medien import MEDIA_EXT
+    if MEDIA is None or not cache or not (f.get("filename") or "").lower().endswith(MEDIA_EXT):
+        return False
+    try:
+        return MEDIA.put(f.get("fileurl") or "", tmp, doc_url=cache["doc_url"],
+                         scope=moodle_doc_scope(cache["cid"], text or ""), title=cache["title"],
+                         filename=f.get("filename") or "", timemodified=int(f.get("timemodified") or 0),
+                         max_bytes=MEDIA_MAX_BYTES)
+    except Exception as ex:  # noqa: BLE001 - Zwischenspeicher ist Beiwerk
+        log.warning("Datei-Zwischenspeicher: %s", str(ex)[:120])
+        return False
+
+
+def _cache_missing(moodle, ctx, files: list[dict], max_file_mb: int, cache: dict, budget: int,
+                   force: bool = False) -> int:
+    """Noch nicht zwischengespeicherte Dateien nachladen (ohne Text neu zu erkennen). -> Anzahl Downloads"""
+    from .medien import MEDIA_EXT
+    if MEDIA is None:
+        return 0
+    n = 0
+    for f in files:
+        if (n >= budget and not force) or not (f.get("filename") or "").lower().endswith(MEDIA_EXT):
+            continue
+        if (f.get("filesize") or 0) > max_file_mb * 1024 * 1024 or \
+                MEDIA.is_cached(f.get("fileurl") or "", int(f.get("timemodified") or 0)):
+            continue
+        try:
+            name, ctype, tmp = moodle.download_to_file(ctx, f["fileurl"], max_file_mb * 1024 * 1024)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Moodle-Datei %s nicht ladbar: %s", (f.get("filename") or "")[:60], str(ex)[:80])
+            continue
+        n += 1
+        if not _cache_put(f, tmp, cache, cache.get("text") or ""):
+            os.unlink(tmp)
+        time.sleep(0.3)
+    return n
+
+
+def _moodle_file_text(moodle, ctx, f: dict, max_file_mb: int, ocr_s: float = 0,
+                      cache: dict | None = None) -> tuple[str | None, bool]:
     """Moodle-Datei gestreamt laden und nur den Text behalten; Bild-PDFs bekommen bis zu ocr_s Sekunden
     Texterkennung. -> (Text oder None bei Fehler, endgueltig?). Nicht endgueltig = OCR nur teilweise/ausgelassen,
-    naechster Lauf versucht es erneut."""
+    naechster Lauf versucht es erneut. cache: Datei danach in den Zwischenspeicher (Seitenansicht/Bilder).
+    Alte Office-Formate (.ppt/.pps/.doc ...) liefern hier keinen Text - den gewinnt der Hintergrund-Dienst nach
+    der Umwandlung (Eintrag '<datei>#medien')."""
     from .oc import extract_document_file, ocr_final
     try:
         name, ctype, tmp = moodle.download_to_file(ctx, f["fileurl"], max_file_mb * 1024 * 1024)
     except Exception as ex:  # noqa: BLE001
         log.warning("Moodle-Datei %s nicht ladbar: %s", (f.get("filename") or "")[:60], str(ex)[:80])
         return None, False
+    if (f.get("filename") or "").lower().endswith(_TEXTLESS):
+        if not _cache_put(f, tmp, cache, ""):
+            os.unlink(tmp)
+        return "", True
+    text, info = None, {}
     try:
         text, info = extract_document_file(name, ctype, tmp, ocr_s)
     finally:
-        os.unlink(tmp)
+        if not _cache_put(f, tmp, cache, text or ""):
+            os.unlink(tmp)
     if text is None:
         log.warning("Moodle-Datei %s: %s", (f.get("filename") or "")[:60], info.get("extract_error"))
     if info.get("ocr"):
@@ -930,9 +1033,9 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
     ocr_s = OCR_BACKGROUND_S if ocr_s is None else ocr_s
     ocr_deadline = time.monotonic() + ocr_total_s
 
-    def file_text(f: dict) -> tuple[str | None, bool]:
+    def file_text(f: dict, cache: dict | None = None) -> tuple[str | None, bool]:
         left = ocr_deadline - time.monotonic()
-        return _moodle_file_text(moodle, ctx, f, max_file_mb, max(0.0, min(ocr_s, left)))
+        return _moodle_file_text(moodle, ctx, f, max_file_mb, max(0.0, min(ocr_s, left)), cache)
 
     cid, cname = course["course_id"], course["name"] or f"Kurs {course['course_id']}"
     sid = f"moodle:{cid}"
@@ -961,9 +1064,10 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
     for s in secs:
         sname = s.get("name") or f"Abschnitt {s.get('section')}"
         if s.get("summary"):
-            changed += db.upsert(url=f"{base}/course/view.php?id={cid}#section-{s.get('section')}", scope=sid,
-                                 source=sid, title=f"{cname} › {sname}", text=_clean_html(s["summary"], 20000),
-                                 kind="moodle")
+            stext = _clean_html(s["summary"], 20000)
+            changed += db.upsert(url=f"{base}/course/view.php?id={cid}#section-{s.get('section')}",
+                                 scope=moodle_doc_scope(cid, stext), source=sid, title=f"{cname} › {sname}",
+                                 text=stext, kind="moodle")
         for m in s.get("modules", []):
             if not m.get("uservisible", True):
                 continue
@@ -997,8 +1101,12 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
             if tfiles:
                 stamp = "dateien:" + ",".join(str(f.get("timemodified") or 0) for f in tfiles)
                 old = db.get(url)
+                cinfo = {"cid": cid, "doc_url": url, "title": mtitle, "text": old["text"] if old else ""}
                 if old and old["lastmod"] == stamp and old["text"]:
                     db.touch(url)
+                    # Moodle fuer alle: Dateien zwischenspeichern (Seitenansicht, Bilder, Download ohne Einschreibung)
+                    files += _cache_missing(moodle, ctx, tfiles, max_file_mb, cinfo, max_files - files,
+                                            force=url == fetch_url)
                     continue
                 contents, complete = [], True
                 for f in tfiles:
@@ -1008,7 +1116,7 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
                     final = True
                     if text is None and (f.get("filesize") or 0) <= max_file_mb * 1024 * 1024 and \
                             (files < max_files or url == fetch_url):
-                        text, final = file_text(f)
+                        text, final = file_text(f, cinfo)
                         files += 1
                         time.sleep(0.3)
                     if text is None or not final:
@@ -1017,13 +1125,16 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
                             db.touch(furl)     # alte Fassung nicht wegraeumen, solange der neue Text fehlt
                     if text and text.strip():
                         contents.append(f"Inhalt der Datei {f.get('filename')}:\n{text}")
+                files += _cache_missing(moodle, ctx, tfiles, max_file_mb, cinfo, max_files - files,
+                                        force=url == fetch_url)
                 if not complete and old and len(old["text"] or "") > len("\n\n".join(parts + contents)) + 40:
                     db.touch(url)              # bisherigen (volleren) Text behalten, naechster Lauf versucht es erneut
                     continue
                 parts += contents
                 lastmod = stamp if complete else ""
-            changed += db.upsert(url=url, scope=sid, source=sid, title=mtitle, text="\n\n".join(parts), kind="moodle",
-                                 lastmod=lastmod)
+            mtext = "\n\n".join(parts)
+            changed += db.upsert(url=url, scope=moodle_doc_scope(cid, mtext), source=sid, title=mtitle, text=mtext,
+                                 kind="moodle", lastmod=lastmod)
             ts = max([f.get("timemodified") or 0 for f in fl] + [0])
             if ts:
                 with db._lock:
@@ -1037,15 +1148,22 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
                         continue
                     furl = (f.get("fileurl") or "").split("?")[0]
                     old = db.get(furl)
+                    fcache = {"cid": cid, "doc_url": furl, "title": f"{mtitle} › {f.get('filename')}",
+                              "text": old["text"] if old else ""}
                     if old and old["lastmod"] == str(f.get("timemodified")):
                         db.touch(furl)
+                        files += _cache_missing(moodle, ctx, [f], max_file_mb, fcache, max_files - files)
                         continue
-                    text, final = file_text(f)
+                    text, final = file_text(f, fcache)
                     if text is None:
                         continue
                     files += 1
+                    if not text and (f.get("filename") or "").lower().endswith(_TEXTLESS):
+                        text = (f"Datei {f.get('filename')} (Praesentation/Dokument im Altformat - Text und Bilder "
+                                "stehen im Eintrag 'Seiten/Bilder' derselben Datei)")
                     if text and len(text) > 40:
-                        changed += db.upsert(url=furl, scope=sid, source=sid, title=f"{mtitle} › {f.get('filename')}",
+                        changed += db.upsert(url=furl, scope=moodle_doc_scope(cid, text), source=sid,
+                                             title=f"{mtitle} › {f.get('filename')}",
                                              text=text, kind="pdf",
                                              lastmod=str(f.get("timemodified")) if final else "")
                         with db._lock:
@@ -1058,9 +1176,10 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
             d = moodle.call(ctx, "mod_forum_get_forum_discussions", forumid=fo["id"], sortorder=1, page=0, perpage=50)
             for x in d.get("discussions", []):
                 durl = f"{base}/mod/forum/discuss.php?d={x.get('discussion')}"
-                changed += db.upsert(url=durl, scope=sid,
+                ftext = _clean_html(x.get("message"), 20000)
+                changed += db.upsert(url=durl, scope=moodle_doc_scope(cid, ftext),
                                      source=sid, title=f"{cname} › {fo.get('name')} › {x.get('subject') or x.get('name')}",
-                                     text=_clean_html(x.get("message"), 20000), kind="forum")
+                                     text=ftext, kind="forum")
                 ts = x.get("timemodified") or x.get("modified") or x.get("created")
                 if ts:   # Datum der Ankuendigung -> Aktualitaet in der Rangfolge + Anzeige
                     with db._lock:

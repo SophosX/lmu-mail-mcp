@@ -149,6 +149,15 @@ class Config:
     video_realtime_factor: float = 0.4      # Schaetzwert fuer die ETA, bis eigene Messwerte vorliegen
     video_requests_per_day: int = 40        # Einzel-Transkripte, die eine Person pro Tag anstossen kann
     video_courses_per_day: int = 5          # ganze Kurse pro Person und Tag
+    # Folien aus Vorlesungsvideos (Standbild + Texterkennung je Folienwechsel) und Bilder aus Moodle-Dateien
+    enable_slides: bool = True
+    video_slides_dir: str = "/var/lib/lmu-mail-mcp/video-folien"
+    enable_media: bool = True
+    media_db_path: str = "/var/lib/lmu-mail-mcp/medien.db"
+    media_cache_dir: str = "/var/lib/lmu-mail-mcp/moodle-dateien"   # Moodle-Dateien (Seitenansicht, Download)
+    media_images_dir: str = "/var/lib/lmu-mail-mcp/datei-bilder"
+    media_cache_max_gb: float = 40.0
+    media_ocr_images: bool = True           # Text in eingebetteten Bildern lesen (tesseract)
     limits: Limits = field(default_factory=Limits)
 
     @property

@@ -30,6 +30,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from pathlib import Path
 from collections import Counter
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
@@ -208,6 +209,26 @@ def pick_tracks(tracks: list[dict]) -> list[str]:
     return out
 
 
+def pick_slide_track(tracks: list[dict], target_w: int = 1280) -> str | None:
+    """Videospur fuer Folienbilder: Breite moeglichst nahe 1280 px (scharf genug fuer Texterkennung, nicht unnoetig
+    gross); Praesentationsspur vor Kamera, wenn es beide gibt."""
+    cand = []
+    for t in tracks or []:
+        uri, fl, mt = t.get("uri") or "", (t.get("flavor") or "").lower(), (t.get("mimetype") or "").lower()
+        if not uri.startswith("https://") or uri.endswith(".m3u8") or "hls" in fl or "dash" in fl:
+            continue
+        if not (mt.startswith("video/") or uri.lower().endswith(".mp4")):
+            continue
+        res = t.get("resolution") or [0, 0]
+        w = (res[0] or 0) if len(res) == 2 else 0
+        if not w:
+            continue
+        pref = 0 if fl.startswith("presentation/") else 1
+        cand.append((pref, abs(w - target_w) + (0 if w >= 960 else 2000), uri))
+    cand.sort()
+    return cand[0][2] if cand else None
+
+
 def page_url(oc_id: str) -> str:
     return f"{TOBIRA}/!v/:{oc_id}"
 
@@ -221,6 +242,20 @@ def tobira_t(seconds: float) -> str:
 
 def link_at(oc_id: str, seconds: float) -> str:
     return f"{page_url(oc_id)}?t={tobira_t(seconds)}"
+
+
+def parse_ts(text: str) -> float | None:
+    """'12:30', '1:02:03', '750', '12m30s' -> Sekunden"""
+    t = (text or "").strip().lower()
+    if re.fullmatch(r"\d+(\.\d+)?", t):
+        return float(t)
+    m = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{1,2})", t)
+    if m:
+        return int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", t)
+    if m and any(m.groups()):
+        return int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+    return None
 
 
 def mmss(seconds: float) -> str:
@@ -507,6 +542,10 @@ CREATE TABLE IF NOT EXISTS links (
 CREATE INDEX IF NOT EXISTS links_oc ON links(oc_id);
 CREATE INDEX IF NOT EXISTS links_cmid ON links(cmid);
 CREATE TABLE IF NOT EXISTS courses (course_id INTEGER PRIMARY KEY, name TEXT, refreshed REAL);
+CREATE TABLE IF NOT EXISTS slides (
+    oc_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'queued', priority INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0, next_try REAL, error TEXT, created REAL, wall_s REAL, track TEXT,
+    note TEXT, items TEXT);
 CREATE TABLE IF NOT EXISTS transcripts (
     oc_id TEXT PRIMARY KEY, created REAL NOT NULL, backend TEXT, model TEXT, language TEXT, duration_s REAL,
     wall_s REAL, rtf REAL, cost_usd REAL, prompt TEXT, hotwords TEXT, segments TEXT NOT NULL, text TEXT NOT NULL,
@@ -721,6 +760,58 @@ class VideoDB:
     def transcript(self, oc_id: str) -> sqlite3.Row | None:
         return self.one("SELECT * FROM transcripts WHERE oc_id=?", (oc_id,))
 
+    # -- Folien (Standbilder + Texterkennung je Folienwechsel)
+    def slides(self, oc_id: str) -> sqlite3.Row | None:
+        return self.one("SELECT * FROM slides WHERE oc_id=?", (oc_id,))
+
+    def slide_items(self, oc_id: str) -> list[dict]:
+        r = self.slides(oc_id)
+        return json.loads(r["items"] or "[]") if r and r["status"] == "done" else []
+
+    def request_slides(self, oc_id: str, priority: int = 0) -> str:
+        r = self.slides(oc_id)
+        if r and r["status"] in ("done", "running"):
+            return r["status"]
+        if r and r["status"] == "failed" and r["attempts"] >= 3 and priority < 10:
+            return "failed"
+        self.x("INSERT INTO slides (oc_id, status, priority) VALUES (?, 'queued', ?) ON CONFLICT(oc_id) DO UPDATE SET "
+               "status='queued', priority=MAX(priority, excluded.priority), next_try=NULL, "
+               "attempts=CASE WHEN excluded.priority>=10 THEN 0 ELSE attempts END", (oc_id, priority))
+        return "queued"
+
+    def claim_slides(self, min_priority: int = 0) -> sqlite3.Row | None:
+        """Naechstes Video fuer Folien: angeforderte zuerst, dann fertige Transkripte ohne Folien."""
+        now = time.time()
+        with self._lock:
+            if min_priority <= 0:
+                self.db.execute("INSERT OR IGNORE INTO slides (oc_id, status) SELECT t.oc_id, 'queued' "
+                                "FROM transcripts t LEFT JOIN slides s ON s.oc_id=t.oc_id WHERE s.oc_id IS NULL")
+            r = self.db.execute("SELECT s.oc_id, v.tracks, v.title FROM slides s JOIN videos v ON v.oc_id=s.oc_id "
+                                "WHERE s.status='queued' AND s.priority>=? AND (s.next_try IS NULL OR s.next_try<=?) "
+                                "AND v.access='ok' ORDER BY s.priority DESC, v.queued_at LIMIT 1",
+                                (min_priority, now)).fetchone()
+            if r:
+                self.db.execute("UPDATE slides SET status='running' WHERE oc_id=?", (r["oc_id"],))
+            return r
+
+    def save_slides(self, oc_id: str, items: list[dict], *, wall_s: float, track: str, note: str) -> None:
+        self.x("INSERT INTO slides (oc_id, status, created, wall_s, track, note, items) VALUES (?, 'done', ?,?,?,?,?) "
+               "ON CONFLICT(oc_id) DO UPDATE SET status='done', priority=0, error=NULL, created=excluded.created, "
+               "wall_s=excluded.wall_s, track=excluded.track, note=excluded.note, items=excluded.items",
+               (oc_id, time.time(), wall_s, track, note, json.dumps(items, ensure_ascii=False)))
+
+    def fail_slides(self, oc_id: str, error: str, final: bool = False) -> str:
+        r = self.slides(oc_id)
+        attempts = (r["attempts"] if r else 0) + 1
+        st = "failed" if final or attempts >= 3 else "queued"
+        delay = (300, 1800, 7200)[min(attempts - 1, 2)]
+        self.x("UPDATE slides SET status=?, attempts=?, error=?, next_try=? WHERE oc_id=?",
+               (st, attempts, error[:300], time.time() + delay, oc_id))
+        return st
+
+    def reset_slides(self) -> int:
+        return self.x("UPDATE slides SET status='queued' WHERE status='running'")
+
     def stats(self) -> dict:
         r = self.one("SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) d, COALESCE(SUM(wall_s),0) w, "
                      "COALESCE(SUM(cost_usd),0) c FROM transcripts")
@@ -732,18 +823,27 @@ class VideoDB:
 # --------------------------------------------------------------------------- Wissensbasis
 
 def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, name: str, title: str,
-                     recorded: str) -> int:
-    """Transkript als Abschnitte (je ~2,5 min) in die Wissensbasis (scope 'video'); alte Abschnitte weg."""
+                     recorded: str, slides: list[dict] | None = None) -> int:
+    """Transkript als Abschnitte (je ~2,5 min) in die Wissensbasis (scope 'video'); alte Abschnitte weg.
+    Folientexte (Texterkennung) kommen in den Abschnitt, in dem die Folie erstmals gezeigt wird."""
+    from .medien import slides_text_for
     base = page_url(oc_id)
     label = name or clean_title(title) or "Video"
     head = f"{course} › {label}" if course else label
     urls = []
-    for s, e, text in index_chunks(segments):
+    chunks = index_chunks(segments)
+    for i, (s, e, text) in enumerate(chunks):
         url = link_at(oc_id, s)
         urls.append(url)
+        body = f"Transkript (automatisch) der Aufzeichnung „{clean_title(title)}“, ab {mmss(s)}:\n{text}"
+        if slides:
+            lo = -1.0 if i == 0 else s
+            hi = 1e9 if i == len(chunks) - 1 else chunks[i + 1][0]
+            st = slides_text_for(slides, lo, hi)
+            if st:
+                body += "\n\nFolien in diesem Abschnitt (Texterkennung):\n" + st
         wissen.upsert(url=url, scope=SCOPE, source=SCOPE, title=f"{head} › Video {mmss(s)}–{mmss(e)}",
-                      text=f"Transkript (automatisch) der Aufzeichnung „{clean_title(title)}“, ab {mmss(s)}:\n{text}",
-                      kind="video", lastmod=oc_id)
+                      text=body, kind="video", lastmod=oc_id)
         if recorded:
             with wissen._lock:
                 wissen.db.execute("UPDATE docs SET modified=? WHERE url=?", (recorded, url))
@@ -755,6 +855,21 @@ def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, n
                 wissen.db.execute("DELETE FROM docs WHERE url=?", (u,))
     wissen.run(SCOPE, finished=time.time(), note="Video-Transkripte")
     return len(urls)
+
+
+def index_video(wissen, db: "VideoDB", oc_id: str) -> int:
+    """Transkript (+ Folien) eines Videos mit dem aktuellen Kurs-/Namensstand (neu) indexieren."""
+    t = db.transcript(oc_id)
+    v = db.video(oc_id)
+    if not t or not v:
+        return 0
+    links = db.links_for(oc_id)
+    link = links[0] if links else None
+    return index_transcript(wissen, oc_id, json.loads(t["segments"]),
+                            course=(link["course_name"] if link else "") or (v["series"] or ""),
+                            name=(link["name"] if link else "") or "", title=v["title"] or "",
+                            recorded=recorded_date(v["title"] or "", v["created"] or ""),
+                            slides=db.slide_items(oc_id))
 
 
 def vocab_texts(wissen, urls: list[str], max_chars: int = 60000) -> list[str]:
@@ -908,6 +1023,60 @@ class VideoService:
              "duration_min": round((v["duration_ms"] or 0) / 60000, 1) if v and v["duration_ms"] else None,
              "series": (v["series"] if v else None) or None, "video_page": page_url(oc_id)}
         return {k: val for k, val in d.items() if val is not None}
+
+    def slides_view(self, oc_id: str, slides_dir: str, folie: int | None = None, at: str | None = None,
+                    search: str | None = None, max_items: int = 200) -> tuple[dict, bytes | None]:
+        """Folien eines Videos: Liste (ohne folie/at) oder eine Folie mit Bild. -> (Antwort, JPEG oder None)"""
+        from .medien import slide_at
+        res: dict[str, Any] = {**self.meta_view(oc_id)}
+        r = self.db.slides(oc_id)
+        if not r or r["status"] != "done":
+            v = self.db.video(oc_id)
+            res["slides_status"] = (r["status"] if r else "none")
+            if r and r["error"]:
+                res["last_error"] = r["error"]
+            if v and v["status"] in ACTIVE:
+                res["note"] = "Die Folien entstehen direkt nach dem Transkript."
+                res.update(self.db.eta(oc_id, self.default_rtf))
+            return res, None
+        items = json.loads(r["items"] or "[]")
+        res["slides_total"] = len(items)
+        res["slides_info"] = {"created": dt.datetime.fromtimestamp(r["created"], TZ).strftime("%Y-%m-%d %H:%M"),
+                              "note": "Folienwechsel automatisch erkannt, Text per Texterkennung (kann Fehler "
+                                      "enthalten); Aufbau-Folien sind zusammengefasst."}
+        if not items:
+            res["note"] = r["note"] or "In diesem Video wurden keine Folien erkannt."
+            return res, None
+        pick = None
+        if folie is not None:
+            if not 1 <= folie <= len(items):
+                raise VideoError(f"Folie {folie} gibt es nicht (1-{len(items)}).")
+            pick = items[folie - 1]
+        elif at:
+            secs = parse_ts(at)
+            if secs is None:
+                raise VideoError("Zeitangabe nicht verstanden (z. B. 12:30 oder 1:02:03).")
+            pick = slide_at(items, secs)
+        if pick is not None:
+            path = Path(slides_dir) / oc_id / pick["img"]
+            res.update({"folie": pick["n"], "at": mmss(pick["start"]), "link": link_at(oc_id, pick["start"]),
+                        "shown": [f"{mmss(a)}-{mmss(b)}" for a, b in pick.get("times") or []],
+                        "text": pick.get("text") or "", "image_size": [pick.get("w"), pick.get("h")]})
+            if pick["n"] > 1:
+                res["previous"] = pick["n"] - 1
+            if pick["n"] < len(items):
+                res["next"] = pick["n"] + 1
+            return res, (path.read_bytes() if path.exists() else None)
+        rows = items
+        if search:
+            q = [w for w in _fold(search).split() if w]
+            rows = [x for x in items if all(w in _fold(x.get("text") or "") for w in q)]
+            res["search"] = search
+            res["match_count"] = len(rows)
+        res["slides"] = [{"folie": x["n"], "at": mmss(x["start"]), "link": link_at(oc_id, x["start"]),
+                          "text": (x.get("text") or "")[:400]} for x in rows[:max_items]]
+        res["hint"] = "Bild einer Folie: video_folien(..., folie=N) oder at='mm:ss'."
+        return res, None
 
     def transcript_view(self, oc_id: str, fmt: str, search: str | None, max_chars: int, offset: int) -> dict:
         t = self.db.transcript(oc_id)

@@ -342,6 +342,7 @@ def test_worker_end_to_end():
                         "-c:v", "libx264", str(silent)], check=True)
         cfg = Config()
         cfg.video_db_path, cfg.video_work_dir = str(tmp / "video.db"), str(tmp / "work")
+        cfg.enable_slides, cfg.enable_media = False, False          # Folien: eigener Test
         w_db = WissenDB(str(tmp / "wissen.db"))
         w_db.upsert(url=f"{B}/mod/folder/view.php?id=32", scope="moodle:7382", source="moodle:7382", title="Lit",
                     text="Hirntoddiagnostik Apnoetest Apnoetest Hirnstammareflexie Hirnstammareflexie", kind="moodle")
@@ -409,6 +410,191 @@ def test_worker_end_to_end():
             vd.fetch_event = orig_fetch
         v3 = w.db.video(oc3)
         assert v3["status"] == "failed" and "Keine herunterladbare" in v3["error"]
+
+
+def _slide_video(tmp: Path, texts: list[str], secs: int = 5, cam: bool = True) -> Path:
+    """Testvideo: je Folie ein Bild mit Text, unten rechts ein bewegtes Kamerafeld."""
+    from PIL import Image, ImageDraw
+    frames = tmp / "frames"
+    frames.mkdir()
+    k = 0
+    for i, t in enumerate(texts):
+        for sec in range(secs):
+            im = Image.new("RGB", (1280, 720), "white")
+            d = ImageDraw.Draw(im)
+            d.rectangle([60, 40, 1220, 140], fill=(0, 120, 60))
+            d.text((80, 60), t.split("|")[0], fill="white", font_size=56)
+            for j, line in enumerate(t.split("|")[1:]):
+                d.text((90, 200 + 70 * j), line, fill="black", font_size=48)
+            if cam:     # "Kamera": wechselnde Helligkeit/Position jede Sekunde
+                x = 1000 + (sec * 37 + i * 11) % 80
+                d.rectangle([980, 520, 1270, 715], fill=(40 + (sec * 53) % 200, 90, 160))
+                d.ellipse([x, 560, x + 120, 700], fill=(220, 180, 150))
+            im.save(frames / f"{k:04d}.png")
+            k += 1
+    out = tmp / "folien.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-framerate", "1", "-i", str(frames / "%04d.png"),
+                    "-f", "lavfi", "-i", f"sine=f=300:d={k}", "-shortest", "-r", "5", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(out)], check=True)
+    return out
+
+
+def test_slides_detect():
+    if not shutil.which("ffmpeg") or not shutil.which("tesseract"):
+        print("  (ffmpeg/tesseract fehlt - uebersprungen)")
+        return
+    from lmu_mail_mcp import medien as md
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        texts = ["Hirntod Diagnostik|Koma und Areflexie", "Hirntod Diagnostik|Koma und Areflexie|Apnoetest",
+                 "Zusatzdiagnostik|EEG Nulllinie|Perfusion", "Hirntod Diagnostik|Koma und Areflexie|Apnoetest"]
+        video = _slide_video(tmp, texts)
+        res = md.extract_slides(video, tmp / "out")
+        sl = res["slides"]
+        # Aufbau (1 -> 2) zusammengefasst, Folie 4 = Folie 2 (zurueckgeblaettert) -> 2 Folien, die erste zweimal gezeigt
+        assert len(sl) == 2, [(x["n"], x["times"], x["text"]) for x in sl]
+        assert "Apnoetest" in sl[0]["text"] and "EEG" in sl[1]["text"]
+        assert len(sl[0]["times"]) == 2 and sl[0]["start"] < 2
+        assert (tmp / "out" / sl[0]["img"]).exists() and sl[0]["w"] == 1280
+        assert md.slide_at(sl, 12)["n"] == 2 and md.slide_at(sl, 17)["n"] == 1
+        txt = md.slides_text_for(sl, 0, 10)
+        assert "[Folie 1, 00:00]" in txt and "EEG" not in txt
+
+
+def test_worker_slides_backlog():
+    if not shutil.which("ffmpeg") or not shutil.which("tesseract"):
+        print("  (ffmpeg/tesseract fehlt - uebersprungen)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        video = _slide_video(tmp, ["Schlaganfall|Lyse bis 4,5 h", "Thrombektomie|bis 24 h"], secs=6)
+        cfg = Config()
+        cfg.video_db_path, cfg.video_work_dir = str(tmp / "video.db"), str(tmp / "work")
+        cfg.video_slides_dir, cfg.enable_media = str(tmp / "folien"), False
+        w_db = WissenDB(str(tmp / "wissen.db"))
+        w = vw.Worker(cfg, backend=FakeBackend(), wissen=w_db)
+        oc = UUID
+        w.db.save_event({"status": "ok", "oc_id": oc, "title": "Schlaganfall", "duration_ms": 12000,
+                         "tracks": [{"uri": "https://v/klein.mp4", "flavor": "presenter/delivery", "mimetype": "video/mp4",
+                                     "resolution": [640, 360]},
+                                    {"uri": "https://v/gross.mp4", "flavor": "presenter/delivery",
+                                     "mimetype": "video/mp4", "resolution": [1280, 720]}]})
+        # Transkript gibt es schon (vor der Folien-Funktion entstanden) -> Folien werden nachgeholt
+        w.db.save_transcript(oc, segments=[[0.0, 5.0, "Lyse"], [6.0, 11.0, "Thrombektomie"]], backend="x", model="y",
+                             duration_s=12, wall_s=3, cost_usd=0, prompt="", hotwords="", meta={})
+        got = []
+        orig = vw.download
+
+        def fake_download(url, dest, **kw):
+            got.append(url)
+            shutil.copy(video, dest)
+            return dest.stat().st_size
+        vw.download = fake_download
+        try:
+            w.run(once=True)
+        finally:
+            vw.download = orig
+        assert got == ["https://v/gross.mp4"], got
+        items = w.db.slide_items(oc)
+        assert len(items) == 2 and "Thrombektomie" in items[1]["text"], items
+        assert (tmp / "folien" / oc / items[0]["img"]).exists()
+        hits = w_db.search("Thrombektomie", [vd.SCOPE])
+        assert hits and any("Folie 2" in (w_db.get(h["url"])["text"]) for h in hits)
+        svc = vd.VideoService(cfg.video_db_path, 0.4)
+        lst, img = svc.slides_view(oc, cfg.video_slides_dir)
+        assert img is None and lst["slides_total"] == 2 and lst["slides"][1]["folie"] == 2
+        one, img = svc.slides_view(oc, cfg.video_slides_dir, at="0:08")
+        assert one["folie"] == 2 and img[:2] == b"\xff\xd8" and "?t=" in one["link"], one
+        assert not list((tmp / "work").glob("*.mp4"))
+        assert vd.parse_ts("1:02:03") == 3723 and vd.parse_ts("12m30s") == 750 and vd.parse_ts("x") is None
+
+
+def test_pick_slide_track():
+    tr = [{"uri": "https://a/854.mp4", "flavor": "presenter/delivery", "mimetype": "video/mp4", "resolution": [854, 480]},
+          {"uri": "https://a/1280.mp4", "flavor": "presenter/delivery", "mimetype": "video/mp4", "resolution": [1280, 720]},
+          {"uri": "https://a/1920.mp4", "flavor": "presenter/delivery", "mimetype": "video/mp4", "resolution": [1920, 1080]},
+          {"uri": "https://a/p1920.mp4", "flavor": "presentation/delivery", "mimetype": "video/mp4",
+           "resolution": [1920, 1080]},
+          {"uri": "https://a/x.m3u8", "flavor": "presentation/hls", "mimetype": "application/x-mpegURL"}]
+    assert vd.pick_slide_track(tr) == "https://a/p1920.mp4"
+    assert vd.pick_slide_track(tr[:3]) == "https://a/1280.mp4"
+    assert vd.pick_slide_track([{"uri": "https://a/ton.m4a", "flavor": "x/y", "mimetype": "audio/mp4"}]) is None
+
+
+def test_personal_data_scope():
+    from lmu_mail_mcp import wissen as wis
+    rows = "\n".join(f"{12345670 + i} Max Muster{i} 23,5 Punkte" for i in range(8))
+    assert wis.personal_data("Ergebnisse Klausur\n" + rows)
+    assert not wis.personal_data("Fusszeile 23528737 " * 30)          # wiederkehrende Kennung zaehlt einmal
+    assert wis.moodle_doc_scope(5100, rows) == "moodle-privat:5100"
+    assert wis.moodle_doc_scope(5100, "Folien Rechtsmedizin") == "moodle:5100"
+    with tempfile.TemporaryDirectory() as tmp:
+        db = WissenDB(str(Path(tmp) / "w.db"))
+        db.upsert(url="u1", scope="moodle:1", source="moodle:1", title="Liste", text=rows, kind="moodle")
+        db.upsert(url="u2", scope="moodle:1", source="moodle:1", title="Folien", text="Lyse", kind="moodle")
+        db.upsert(url="u3", scope="moodle-privat:2", source="moodle:2", title="frei", text="nichts", kind="moodle")
+        assert wis.reclassify_moodle_private(db) == 2
+        assert db.get("u1")["scope"] == "moodle-privat:1" and db.get("u3")["scope"] == "moodle:2"
+        assert sorted(db.moodle_scopes(max_age_s=0)) == ["moodle:1", "moodle:2"]
+
+
+def test_medien_files():
+    from PIL import Image, ImageDraw
+    from lmu_mail_mcp import medien as md
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        # PDF mit 3 Seiten: Seite 1 Abbildung mit Beschriftung, Logo auf allen Seiten
+        pages = []
+        logo = Image.new("RGB", (200, 200), (0, 120, 60))
+        for i in range(3):
+            pg = Image.new("RGB", (1240, 1754), "white")
+            pg.paste(logo, (1000, 40))
+            if i == 0:
+                fig = Image.new("RGB", (700, 400), (230, 230, 250))
+                ImageDraw.Draw(fig).text((40, 150), "Arteria cerebri media", fill="black", font_size=48)
+                pg.paste(fig, (200, 500))
+            pages.append(pg)
+        src = tmp / "folien.pdf"
+        pages[0].save(src, save_all=True, append_images=pages[1:], resolution=150)
+        # Bilder einzeln einbetten geht mit PIL nicht (ganze Seite = ein Bild) -> Seite als Bild, Abdeckung ~100 %:
+        imgs, n = md.extract_images(src, tmp / "img")
+        assert n == 3
+        jpg, w, h = md.render_page(src, 1, width=800)
+        assert jpg[:2] == b"\xff\xd8" and w == 800
+        db = md.MedienDB(str(tmp / "m.db"), str(tmp / "cache"), str(tmp / "bilder"))
+        wdb = WissenDB(str(tmp / "w.db"))
+        url = "https://www.med.moodle.elearning.lmu.de/webservice/pluginfile.php/1/mod_resource/content/1/folien.pdf"
+        doc = "https://www.med.moodle.elearning.lmu.de/mod/resource/view.php?id=9"
+        wdb.upsert(url=doc, scope="moodle:7", source="moodle:7", title="Kurs › Folien", text="Folien", kind="moodle")
+        cp = tmp / "kopie.pdf"
+        shutil.copy(src, cp)
+        assert db.put(url + "?forcedownload=1", cp, doc_url=doc, scope="moodle:7", title="Kurs › Folien",
+                      filename="folien.pdf", timemodified=5)
+        assert not cp.exists() and db.is_cached(url, 5) and not db.is_cached(url, 6)
+        assert [r["url"] for r in db.files_for(doc)] == [url] and db.has_media(url.replace("/webservice", ""))
+        row = db.claim()
+        res = md.process_file(db, wdb, row, tmp / "work")
+        assert res["pages"] == 3 and db.file(url)["status"] == "done"
+        # ohne eigene Texte/Bildtexte kein '#medien'-Eintrag noetig; Aufraeumen, wenn der Moodle-Eintrag weg ist
+        with wdb._lock:
+            wdb.db.execute("DELETE FROM docs WHERE url=?", (doc,))
+        assert md.cleanup(db, wdb) == 1 and not db.files_for(doc) and not list((tmp / "cache").glob("*"))
+        if shutil.which("soffice"):
+            odp = tmp / "test.odt"
+            import zipfile
+            with zipfile.ZipFile(odp, "w") as z:
+                z.writestr("mimetype", "application/vnd.oasis.opendocument.text", compress_type=zipfile.ZIP_STORED)
+                z.writestr("META-INF/manifest.xml", '<?xml version="1.0"?><manifest:manifest xmlns:manifest='
+                           '"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry '
+                           'manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>'
+                           '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+                           '</manifest:manifest>')
+                z.writestr("content.xml", '<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:'
+                           'names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:'
+                           'text:1.0"><office:body><office:text><text:p>Liquorpunktion Kontraindikationen</text:p>'
+                           '</office:text></office:body></office:document-content>')
+            pdf = md.to_pdf(odp, tmp / "work")
+            assert pdf.exists() and "Liquorpunktion" in md.page_texts(pdf)[0]
 
 
 if __name__ == "__main__":

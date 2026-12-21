@@ -1,9 +1,13 @@
 """Hintergrund-Dienst ``lmu-video-worker``: arbeitet die Video-Warteschlange (video.db) ab.
 
-Pro Video: kleinste mp4-Spur laden (hoechstens ``video_max_downloads`` gleichzeitig, Wiederholung mit Backoff,
-Fortsetzen per Range) -> ffmpeg zu 16 kHz Mono -> transkribieren (lokal faster-whisper oder OpenAI) -> Ergebnis in
+Pro Video: mp4-Spur laden (fuer Folien die Videospur um 1280 px, sonst die kleinste; hoechstens
+``video_max_downloads`` gleichzeitig, Wiederholung mit Backoff, Fortsetzen per Range) -> ffmpeg zu 16 kHz Mono ->
+transkribieren (lokal faster-whisper oder OpenAI) -> Folienwechsel erkennen (Standbild + Texterkennung) -> Ergebnis in
 video.db + Abschnitte in die Wissensbasis (scope 'video'). Robust gegen Neustarts: beim Start gehen laufende Auftraege
 zurueck in die Warteschlange; Fehler werden bis zu dreimal mit wachsendem Abstand wiederholt.
+
+Daneben (eigener Thread): Moodle-Dateien aus dem Zwischenspeicher auswerten (medien.py: Office -> PDF, Bilder, Text in
+Bildern). Angeforderte Dateien sofort, der Rest nur, wenn gerade nichts transkribiert wird.
 
 Aufrufe:
   python -m lmu_mail_mcp.video_worker                 Dienst (systemd)
@@ -29,6 +33,7 @@ import urllib.request
 import wave
 from pathlib import Path
 
+from . import medien as md
 from . import video as vd
 from .config import Config, load_config
 
@@ -77,10 +82,18 @@ def download(url: str, dest: Path, max_bytes: int = 4 << 30, attempts: int = 4, 
     raise vd.VideoError(f"Download fehlgeschlagen ({type(err).__name__ if err else 'unbekannt'}).")
 
 
-def has_audio(path: Path) -> bool:
-    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+def _has_stream(path: Path, kind: str) -> bool:
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", kind, "-show_entries", "stream=index",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=120)
     return bool(r.stdout.strip())
+
+
+def has_audio(path: Path) -> bool:
+    return _has_stream(path, "a")
+
+
+def has_video(path: Path) -> bool:
+    return _has_stream(path, "v")
 
 
 def to_wav(src: Path, dst: Path) -> float:
@@ -250,17 +263,27 @@ class Worker:
             wissen = WissenDB(cfg.wissen_db_path)
         self.wissen = wissen
         self.stop = threading.Event()
+        self.slides_dir = Path(cfg.video_slides_dir)
+        self.dl_sem = threading.Semaphore(max(1, cfg.video_max_downloads))
+        self.busy = threading.Event()          # gerade Transkription/Folien -> Datei-Auswertung wartet
+        self.medien = md.MedienDB(cfg.media_db_path, cfg.media_cache_dir, cfg.media_images_dir) \
+            if cfg.enable_media else None
+        self._video_track: dict[str, str] = {}
 
     # -- Vorbereitung (Download-Threads)
     def prepare(self, r) -> Path:
         oc = r["oc_id"]
-        tracks = vd.pick_tracks(json.loads(r["tracks"] or "[]"))
+        raw = json.loads(r["tracks"] or "[]")
+        tracks = vd.pick_tracks(raw)
+        slide_uri = vd.pick_slide_track(raw) if self.cfg.enable_slides else None
+        if slide_uri:       # eine Datei fuer Ton und Folienbilder
+            tracks = [slide_uri] + [t for t in tracks if t != slide_uri]
         refreshed = False
         if not tracks:
             tracks, refreshed = self._refresh_tracks(oc), True
         if not tracks:
             raise vd.VideoError("Keine herunterladbare Videodatei (nicht oeffentlich oder nur Livestream).")
-        mp4, wav = self.work / f"{oc}.mp4", self.work / f"{oc}.wav"
+        mp4, wav, video = self.work / f"{oc}.mp4", self.work / f"{oc}.wav", self.work / f"{oc}.video.mp4"
         tried = 0
         i = 0
         while i < len(tracks) and tried < 3:
@@ -269,7 +292,8 @@ class Worker:
             tried += 1
             mp4.unlink(missing_ok=True)
             try:
-                download(uri, mp4)
+                with self.dl_sem:
+                    download(uri, mp4)
             except vd.VideoError as ex:
                 if "HTTP 404" in str(ex) and not refreshed:     # Spur neu veroeffentlicht -> Adressen auffrischen
                     tracks, refreshed, i, tried = self._refresh_tracks(oc), True, 0, 0
@@ -277,10 +301,17 @@ class Worker:
                 raise
             if self.stop.is_set():
                 raise Stopping()
+            keep = uri == slide_uri and has_video(mp4)
             if not has_audio(mp4):
                 log.info("%s: Spur ohne Ton, naechste", oc)
+                if keep:
+                    mp4.replace(video)
+                    self._video_track[oc] = uri
                 continue
             to_wav(mp4, wav)
+            if keep:
+                mp4.replace(video)          # fuer die Folien nach der Transkription
+                self._video_track[oc] = uri
             mp4.unlink(missing_ok=True)
             return wav
         mp4.unlink(missing_ok=True)
@@ -361,7 +392,7 @@ class Worker:
                                 hotwords=ctx["hotwords"], meta=meta)
         try:
             n = vd.index_transcript(self.wissen, oc, segs, course=ctx["course"], name=ctx["name"],
-                                    title=r["title"] or "", recorded=meta["recorded"])
+                                    title=r["title"] or "", recorded=meta["recorded"], slides=self.db.slide_items(oc))
         except Exception:  # noqa: BLE001 - Transkript ist gespeichert, Index holt der naechste Lauf nach
             log.exception("%s: Indexierung fehlgeschlagen", oc)
             n = 0
@@ -370,38 +401,157 @@ class Worker:
                  oc, duration / 60, wall / 60, wall / duration if duration else 0, len(segs), n, cost,
                  (r["title"] or "")[:60])
 
+    # -- Folien (Haupt-Thread, nach der Transkription bzw. nachgeholt)
+    def do_slides(self, oc: str) -> None:
+        video = self.work / f"{oc}.video.mp4"
+        uri = self._video_track.pop(oc, "")
+        self.db.request_slides(oc)
+        self.db.x("UPDATE slides SET status='running' WHERE oc_id=?", (oc,))
+        try:
+            if not video.exists():
+                v = self.db.video(oc)
+                uri = vd.pick_slide_track(json.loads((v["tracks"] if v else None) or "[]")) or ""
+                if not uri:
+                    self._refresh_tracks(oc)
+                    v = self.db.video(oc)
+                    uri = vd.pick_slide_track(json.loads((v["tracks"] if v else None) or "[]")) or ""
+                if not uri:
+                    self.db.save_slides(oc, [], wall_s=0, track="", note="keine Videospur")
+                    return
+                with self.dl_sem:
+                    download(uri, video)
+            if self.stop.is_set():
+                raise Stopping()
+            res = md.extract_slides(video, self.slides_dir / oc, stop=self.stop)
+            self.db.save_slides(oc, res["slides"], wall_s=res["wall_s"], track=uri, note=res["note"])
+            n = vd.index_video(self.wissen, self.db, oc)
+            log.info("%s Folien: %d erkannt in %.0f s (%d Index-Abschnitte)%s", oc, len(res["slides"]), res["wall_s"],
+                     n, f" - {res['note']}" if res["note"] else "")
+        except (Stopping, InterruptedError):
+            self.db.x("UPDATE slides SET status='queued' WHERE oc_id=?", (oc,))
+            raise Stopping()
+        except vd.VideoError as ex:
+            st = self.db.fail_slides(oc, str(ex), final="nicht abrufbar" in str(ex))
+            log.warning("%s Folien: %s -> %s", oc, ex, st)
+        except Exception as ex:  # noqa: BLE001
+            log.exception("%s: Folien fehlgeschlagen", oc)
+            self.db.fail_slides(oc, f"Interner Fehler ({type(ex).__name__})")
+        finally:
+            video.unlink(missing_ok=True)
+
+    # -- Moodle-Dateien (eigener Thread)
+    def media_loop(self) -> None:
+        if self.medien is None:
+            return
+        n = self.medien.reset_running()
+        if n:
+            log.info("%d Datei-Auswertung(en) zurueckgesetzt", n)
+        last_clean = 0.0
+        work = self.work / "medien"
+        while not self.stop.is_set():
+            try:
+                r = self.medien.one("SELECT url FROM files WHERE status='queued' AND priority>=10 LIMIT 1")
+                if r is None and self.busy.is_set():       # Hintergrund-Bestand nur, wenn sonst nichts laeuft
+                    self.stop.wait(15)
+                    continue
+                row = self.medien.claim()
+                if row is None:
+                    if time.time() - last_clean > 3600:
+                        last_clean = time.time()
+                        k = md.cleanup(self.medien, self.wissen)
+                        if k:
+                            log.info("Datei-Zwischenspeicher: %d veraltete Eintraege entfernt", k)
+                    self.stop.wait(20)
+                    continue
+            except Exception:  # noqa: BLE001
+                log.exception("Datei-Warteschlange nicht lesbar")
+                self.stop.wait(60)
+                continue
+            t0 = time.time()
+            try:
+                res = md.process_file(self.medien, self.wissen, row, work, ocr_images=self.cfg.media_ocr_images)
+                log.info("Datei %s: %d Seiten, %d Bilder (%d mit Text)%s in %.0f s", (row["filename"] or "")[:60],
+                         res["pages"], res["images"], res["image_texts"], ", umgewandelt" if res["converted"] else "",
+                         time.time() - t0)
+            except Exception as ex:  # noqa: BLE001
+                log.warning("Datei %s: %s", (row["filename"] or "")[:60], str(ex)[:200])
+                self.medien.fail(row["url"], f"{type(ex).__name__}: {str(ex)[:200]}")
+
+    def _transcribe_job(self, r) -> bool:
+        """-> False, wenn der Dienst anhaelt."""
+        try:
+            self.transcribe(r)
+        except Stopping:
+            self.db.x("UPDATE videos SET status='queued', phase=NULL, progress=NULL, audio_path=NULL "
+                      "WHERE oc_id=?", (r["oc_id"],))
+            return False
+        except vd.VideoError as ex:
+            log.warning("%s: %s", r["oc_id"], ex)
+            self.db.fail(r["oc_id"], str(ex))
+            (self.work / f"{r['oc_id']}.video.mp4").unlink(missing_ok=True)
+            return True
+        except Exception as ex:  # noqa: BLE001
+            log.exception("%s: Transkription fehlgeschlagen", r["oc_id"])
+            self.db.fail(r["oc_id"], f"Interner Fehler bei der Transkription ({type(ex).__name__}).")
+            (self.work / f"{r['oc_id']}.video.mp4").unlink(missing_ok=True)
+            return True
+        if self.cfg.enable_slides:
+            try:
+                self.do_slides(r["oc_id"])
+            except Stopping:
+                return False
+        return True
+
+    def _slides_job(self, row) -> bool:
+        try:
+            self.do_slides(row["oc_id"])
+        except Stopping:
+            return False
+        return True
+
     def run(self, once: bool = False) -> None:
         n = self.db.reset_running()
+        self.db.reset_slides()
         for f in self.work.glob("*"):
             if f.suffix in (".mp4", ".wav"):
                 f.unlink(missing_ok=True)
-        log.info("Video-Worker gestartet (%s/%s, %d Threads, %d Downloads); %d Auftraege zurueckgesetzt",
-                 self.backend.name, self.backend.model_name, self.cfg.video_threads, self.cfg.video_max_downloads, n)
+        log.info("Video-Worker gestartet (%s/%s, %d Threads, %d Downloads, Folien %s, Dateien %s); "
+                 "%d Auftraege zurueckgesetzt", self.backend.name, self.backend.model_name, self.cfg.video_threads,
+                 self.cfg.video_max_downloads, "an" if self.cfg.enable_slides else "aus",
+                 "an" if self.medien is not None else "aus", n)
         threads = [threading.Thread(target=self.download_loop, daemon=True, name=f"download-{i}")
                    for i in range(max(1, self.cfg.video_max_downloads))]
+        if self.medien is not None and not once:
+            threads.append(threading.Thread(target=self.media_loop, daemon=True, name="medien"))
         for t in threads:
             t.start()
         try:
             while not self.stop.is_set():
-                r = self.db.claim_ready()
-                if not r:
-                    if once and not self.db.queue_order():
+                # angeforderte Folien vor der naechsten Transkription, nachzuholende erst bei leerer Warteschlange
+                row = self.db.claim_slides(min_priority=10) if self.cfg.enable_slides else None
+                if row is not None:
+                    self.busy.set()
+                    if not self._slides_job(row):
                         break
-                    self.backend.idle()
-                    self.stop.wait(3)
                     continue
-                try:
-                    self.transcribe(r)
-                except Stopping:
-                    self.db.x("UPDATE videos SET status='queued', phase=NULL, progress=NULL, audio_path=NULL "
-                              "WHERE oc_id=?", (r["oc_id"],))
+                r = self.db.claim_ready()
+                if r is not None:
+                    self.busy.set()
+                    if not self._transcribe_job(r):
+                        break
+                    continue
+                if self.cfg.enable_slides and not self.db.queue_order():
+                    row = self.db.claim_slides()
+                    if row is not None:
+                        self.busy.set()
+                        if not self._slides_job(row):
+                            break
+                        continue
+                self.busy.clear()
+                if once and not self.db.queue_order():
                     break
-                except vd.VideoError as ex:
-                    log.warning("%s: %s", r["oc_id"], ex)
-                    self.db.fail(r["oc_id"], str(ex))
-                except Exception as ex:  # noqa: BLE001
-                    log.exception("%s: Transkription fehlgeschlagen", r["oc_id"])
-                    self.db.fail(r["oc_id"], f"Interner Fehler bei der Transkription ({type(ex).__name__}).")
+                self.backend.idle()
+                self.stop.wait(3)
         finally:
             self.stop.set()
             for t in threads:
@@ -414,15 +564,9 @@ def reindex_all(cfg: Config) -> int:
     db = vd.VideoDB(cfg.video_db_path)
     wissen = WissenDB(cfg.wissen_db_path)
     n = 0
-    for t in db.q("SELECT t.oc_id, t.segments, v.title, v.series, v.created FROM transcripts t "
-                  "JOIN videos v ON v.oc_id = t.oc_id"):
-        links = db.links_for(t["oc_id"])
-        link = links[0] if links else None
-        vd.index_transcript(wissen, t["oc_id"], json.loads(t["segments"]),
-                            course=(link["course_name"] if link else "") or (t["series"] or ""),
-                            name=(link["name"] if link else "") or "", title=t["title"] or "",
-                            recorded=vd.recorded_date(t["title"] or "", t["created"] or ""))
-        n += 1
+    for t in db.q("SELECT oc_id FROM transcripts"):
+        if vd.index_video(wissen, db, t["oc_id"]):
+            n += 1
     return n
 
 
