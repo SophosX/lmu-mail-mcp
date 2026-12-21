@@ -132,6 +132,23 @@ class Config:
     ai_effort: str = "low"           # Uebersicht soll schnell kommen
     ai_daily_limit: int = 40         # Antworten pro Person und Tag (Cache-Treffer zaehlen nicht)
     ai_web_search: bool = True       # KI darf einmal auf LMU-/Amts-Seiten im Web suchen, wenn die Quellen nicht reichen
+    # Kursvideos (LMU Opencast/LMUcast): Transkripte fuer alle angemeldeten Personen; erstellt vom Dienst
+    # lmu-video-worker. Messung 2026-12-21 (4 vCPU EPYC 9354P, keine GPU): large-v3-turbo int8 greedy 0,38 x Echtzeit,
+    # medium int8 beam 5 0,91 x Echtzeit (und schlechter) -> Standard turbo.
+    enable_video: bool = True
+    video_db_path: str = "/var/lib/lmu-mail-mcp/video.db"
+    video_work_dir: str = "/var/lib/lmu-mail-mcp/video-work"
+    video_models_dir: str = "/var/lib/lmu-mail-mcp/models/whisper"
+    video_backend: str = "local"            # local (faster-whisper) | openai (Schluessel in /etc/lmu-mail-mcp/openai.json)
+    video_model: str = "large-v3-turbo"
+    video_compute_type: str = "int8"
+    video_threads: int = 4
+    video_beam_size: int = 1
+    video_openai_model: str = "whisper-1"   # liefert Segmente mit Zeitstempeln; gpt-4o-*-transcribe nur grob
+    video_max_downloads: int = 2
+    video_realtime_factor: float = 0.4      # Schaetzwert fuer die ETA, bis eigene Messwerte vorliegen
+    video_requests_per_day: int = 40        # Einzel-Transkripte, die eine Person pro Tag anstossen kann
+    video_courses_per_day: int = 5          # ganze Kurse pro Person und Tag
     limits: Limits = field(default_factory=Limits)
 
     @property

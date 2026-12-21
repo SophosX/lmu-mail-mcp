@@ -10,7 +10,7 @@ import os
 import re
 import threading
 import time
-from typing import Annotated, Any, Callable
+from typing import Annotated, Any, Callable, Literal
 
 import anyio
 from imapclient.exceptions import IMAPClientError
@@ -29,6 +29,7 @@ from . import kalender_teilen as kt
 from . import mailbox as mb
 from . import mwn
 from . import moodle as mdl
+from . import video as vd
 from .downloads import DownloadCache
 from . import telegram as tgm
 from .tgweb import TgWeb
@@ -102,6 +103,13 @@ questions and never present past dates as upcoming. Always state source and date
 
 ALTFRAGEN (old exam questions): altfragen_suche (filter by subject) and altfragen_faecher.
 
+LECTURE VIDEOS (Moodle courses link LMU Opencast/LMUcast recordings): video_liste(course_id) lists them with
+transcript status; video_transkript(cmid or url) returns the German transcript with [mm:ss] timestamps (search=...
+finds passages with links that jump to the moment in the video). Missing transcripts are queued automatically -
+tell the user the estimated time and call again later. video_kurs_transkribieren(course_id) queues a whole course.
+Transcripts are machine-made: names and technical terms can be misspelled. Finished transcripts are also found by
+lmu_suche (source 'Video (Transkript)').
+
 TELEGRAM (read-only, user's own account): telegram_list_chats, telegram_get_messages (whole history, paging),
 telegram_search_messages, telegram_read_file / telegram_download_file. Only groups the user allowed. If Telegram is not
 connected or a group is missing, call telegram_manage and give the user the link - you cannot allow groups yourself.
@@ -156,6 +164,7 @@ class App:
         self.tg = tgm.TelegramService(self.store, cfg.public_url)
         self.tgweb = TgWeb(cfg, self.store, self.tg, self.web)
         self.wissen = wis.WissenDB(cfg.wissen_db_path)
+        self.video = vd.VideoService(cfg.video_db_path, cfg.video_realtime_factor) if cfg.enable_video else None
         self._jobs: set[str] = set()
         self._jobs_lock = threading.Lock()
         self._moodle_courses: dict[str, tuple[float, list]] = {}
@@ -415,6 +424,9 @@ class App:
     def _wissen_scopes(self, ctx: GrantCtx, notes: list[str], kick: bool = True) -> list[str]:
         scopes = ["public", f"altfragen:{ctx.email.lower()}"] + self.wissen.shared_scopes(ctx.email)
         cfg = self.cfg
+        # Video-Transkripte (Kursvideos aus Moodle) sehen alle angemeldeten Personen (Betreiber-Entscheidung 2026-12-21)
+        if cfg.enable_video:
+            scopes.append(vd.SCOPE)
         # OC-intern: nur mit bestaetigtem OC-Zugang; Index woechentlich mit dem Zugang einer berechtigten Person
         if self.store.get_flag(ctx.email, "oc_ok"):
             scopes.append("oc")
@@ -468,7 +480,7 @@ class App:
 
     @staticmethod
     def _scope_label(scope: str) -> str:
-        return {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(
+        return {"public": "Web (oeffentlich)", "oc": "OC (intern)", vd.SCOPE: "Video (Transkript)"}.get(
             scope, "Altfragen" if scope.startswith("altfragen:") else "Moodle")
 
     @staticmethod
@@ -478,7 +490,10 @@ class App:
                 "snippet": h["snip"], "type": h["kind"], "document_date": h.get("modified") or None,
                 "last_checked": dt.datetime.fromtimestamp(h["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")
                 if h["fetched"] else None,
-                "open_with": {"tool": "lmu_wissen_seite", "args": {"url": h["url"]}}}
+                "open_with": {"tool": "lmu_wissen_seite", "args": {"url": h["url"]}},
+                **({"video_at": h["url"], "full_transcript": {"tool": "video_transkript",
+                                                              "args": {"url": h["url"].split("?", 1)[0]}}}
+                   if h["scope"] == vd.SCOPE else {})}
 
     def _altfragen_hybrid(self, query: str, scopes: list[str], subject: str | None, limit: int) -> list[dict]:
         if not scopes:
@@ -581,6 +596,8 @@ class App:
             return self.wissen.get(url), "updated" if ch else "unchanged"
         if scope.startswith("altfragen:"):
             return row, "static"
+        if scope == vd.SCOPE:
+            return row, "transcript"
         if scope.startswith("moodle:"):
             cid = int(scope.split(":", 1)[1])
             if "pluginfile.php" in url:
@@ -809,7 +826,9 @@ class App:
                "live_check": {"updated": "jetzt live geholt - Inhalt war geaendert",
                               "unchanged": "jetzt live geprueft - unveraendert",
                               "unreachable": "Quelle gerade nicht erreichbar - Inhalt vom Stand unten",
-                              "static": "Altfragen-Export (Stand des Imports, nicht live)"}[status],
+                              "static": "Altfragen-Export (Stand des Imports, nicht live)",
+                              "transcript": "Automatisches Transkript einer Vorlesungsaufzeichnung (Ausschnitt ab dem "
+                                            "Zeitstempel der URL); ganzes Transkript: video_transkript"}[status],
                "as_of": dt.datetime.fromtimestamp(row["fetched"], kal.TZ).strftime("%Y-%m-%d %H:%M")}
         if search:
             words = search.lower().split()
@@ -818,6 +837,82 @@ class App:
             res["text"] = text[:max_chars]
             res["text_truncated"] = len(text) > max_chars
         return res
+
+    # ------------------------------------------------------------------ Kursvideos (Transkripte)
+    def _video_enabled(self) -> vd.VideoService:
+        if not self.cfg.enable_video or self.video is None:
+            raise ToolError("Video-Transkripte sind auf diesem Server abgeschaltet.")
+        return self.video
+
+    def _course_name(self, ctx: GrantCtx, course_id: int) -> str:
+        try:
+            c = next((c for c in self._user_courses(ctx) if c["course_id"] == course_id), None)
+            if c and c.get("name"):
+                return c["name"]
+            res = self.moodle.call(ctx, "core_course_get_courses_by_field", field="id", value=str(course_id))
+            cs = res.get("courses") or [] if isinstance(res, dict) else []
+            if cs:
+                return cs[0].get("fullname") or cs[0].get("displayname") or ""
+        except Exception:  # noqa: BLE001 - Name ist nur Beiwerk
+            pass
+        return (self.video.db.course(course_id) or {"name": ""})["name"] or f"Moodle-Kurs {course_id}"
+
+    def _video_rows(self, ctx: GrantCtx, course_id: int) -> tuple[str, list, str]:
+        """Videos eines Kurses - frisch aus Moodle mit dem Zugang der Person, sonst (nicht eingeschrieben) aus dem
+        Zwischenspeicher, den eine andere Person angelegt hat: Transkripte sehen alle (Betreiber-Entscheidung)."""
+        svc = self._video_enabled()
+        try:
+            secs = self.moodle.call(ctx, "core_course_get_contents", courseid=course_id)
+        except mdl.MoodleError as ex:
+            c = svc.db.course(course_id)
+            if not c:
+                raise ToolError(f"Kurs {course_id} ist mit deinem Moodle-Zugang nicht abrufbar ({str(ex)[:120]}) und "
+                                f"wurde noch von niemandem mit Zugang aufgelistet.")
+            return c["name"], svc.db.course_rows(course_id), "zwischengespeichert (kein eigener Moodle-Zugriff)"
+        pages: dict[int, str] = {}
+        if any(m.get("modname") == "page" for sec in secs for m in sec.get("modules", []) or []):
+            try:
+                for pg in self.moodle.call(ctx, "mod_page_get_pages_by_courses", courseids=[course_id]).get("pages", []):
+                    pages[int(pg.get("coursemodule") or 0)] = pg.get("content") or ""
+            except Exception:  # noqa: BLE001
+                pass
+        name = self._course_name(ctx, course_id)
+        return name, svc.refresh_course(course_id, name, secs, pages), "Moodle (live)"
+
+    def _video_lookup(self, ctx: GrantCtx, cmid: int | None, url: str | None) -> str | dict:
+        """-> opencast_id oder (mehrere Videos unter einer Aktivitaet) eine Auswahl."""
+        svc = self._video_enabled()
+        if url:
+            url = url.strip()
+            if not vd.parse_ref(url):
+                raise ToolError("Kein LMU-Videolink (erwartet opencast.lmu.de/!v/... oder cast.itunes.uni-muenchen.de/...).")
+            oc = svc.oc_id_for(url, force=not (svc.db.mapped(url) or {"oc_id": None})["oc_id"])
+            if not oc:
+                err = (svc.db.mapped(url) or {"error": None})["error"] or "nicht aufloesbar"
+                raise ToolError(f"Video nicht verfuegbar: {err}.")
+            svc.ensure_meta(oc)
+            return oc
+        if not cmid:
+            raise ToolError("Bitte cmid (aus video_liste) oder url angeben.")
+        rows = svc.db.links_by_cmid(cmid)
+        if not rows:
+            try:
+                cm = self.moodle.call(ctx, "core_course_get_course_module", cmid=cmid)["cm"]
+            except mdl.MoodleError as ex:
+                raise ToolError(f"Aktivitaet {cmid} ist in Moodle nicht abrufbar ({str(ex)[:120]}) und noch nicht "
+                                f"bekannt - bitte den Videolink (url) angeben.")
+            self._video_rows(ctx, int(cm["course"]))
+            rows = svc.db.links_by_cmid(cmid)
+        usable = [r for r in rows if r["oc_id"]]
+        if not usable:
+            raise ToolError("Unter dieser Aktivitaet ist kein abrufbares LMU-Video verlinkt (nicht oeffentlich oder "
+                            "kein Opencast-Link).")
+        ocs = list(dict.fromkeys(r["oc_id"] for r in usable))
+        if len(ocs) > 1:
+            return {"status": "choose", "note": "Unter dieser Aktivitaet sind mehrere Videos verlinkt - bitte mit url "
+                                                "eines davon waehlen.",
+                    "videos": [{"url": r["url"], **svc.meta_view(r["oc_id"])} for r in usable]}
+        return ocs[0]
 
     def _moodle_enabled(self) -> None:
         if not self.cfg.enable_moodle:
@@ -1599,6 +1694,157 @@ class App:
             return await self._moodle("moodle_call", {"function": function[:60]},
                                       lambda ctx: self.moodle.generic(ctx, function, params or {}))
 
+        # -------------------------------------------------- Kursvideos (Transkripte)
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def video_liste(course_id: MoodleCourseArg) -> Any:
+            """Lecture videos and podcasts (LMU Opencast/LMUcast) linked in a Med.Moodle course: name, title,
+            lecturer, recording date, duration and transcript status (none/queued/running/done, with ETA). Read a
+            transcript with video_transkript(cmid or url); queue all with video_kurs_transkribieren(course_id)."""
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+            svc = self._video_enabled()
+
+            def work():
+                name, rows, source = self._video_rows(ctx, course_id)
+                vids = [svc.row_view(r) for r in rows]
+                secs = sum(r["duration_ms"] or 0 for r in rows if r["oc_id"]) / 1000
+                st = [v.get("transcript") for v in vids]
+                return {"course_id": course_id, "course": name, "source": source, "count": len(vids),
+                        "total_hours": round(secs / 3600, 1), "transcripts_done": st.count("done"),
+                        "in_queue": st.count("queued") + st.count("running"), "videos": vids,
+                        "queue": svc.db.queue_summary(self.cfg.video_realtime_factor),
+                        "hint": "Transkript: video_transkript(cmid=...) bzw. bei mehreren Videos einer Aktivitaet "
+                                "video_transkript(url=...). Ganzer Kurs: video_kurs_transkribieren."}
+            try:
+                res = await anyio.to_thread.run_sync(work)
+            except (vd.VideoError, mdl.MoodleError, ToolError) as ex:
+                self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="video_liste",
+                                 detail={"course_id": course_id, "error": str(ex)[:200]}, ok=False)
+                raise ToolError(str(ex))
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="video_liste",
+                             detail={"course_id": course_id, "count": res["count"]})
+            return {"_security_notice": vd.UNTRUSTED_NOTICE, **res}
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def video_transkript(
+            cmid: Annotated[int | None, Field(ge=1, description="cmid of the video activity (from video_liste or "
+                                                                "moodle_course_contents)")] = None,
+            url: Annotated[str | None, Field(description="Or the video link (opencast.lmu.de/!v/... or "
+                                                         "cast.itunes.uni-muenchen.de/...)")] = None,
+            format: Annotated[Literal["text", "segments"], Field(
+                description="text = paragraphs with [mm:ss]; segments = short timed segments")] = "text",
+            search: Annotated[str | None, Field(description="Only passages containing all these words, with "
+                                                            "timestamps and links into the video")] = None,
+            max_chars: Annotated[int, Field(ge=1000, le=200000)] = 40000,
+            offset: Annotated[int, Field(ge=0, description="next_offset from the previous call")] = 0,
+            download: Annotated[Literal["none", "txt", "vtt"], Field(
+                description="Also return a short-lived download link for the whole transcript")] = "none",
+        ) -> Any:
+            """Transcript of a lecture video from a Med.Moodle course (German, machine-made, with timestamps and
+            metadata). If none exists yet it is queued automatically; the answer then gives status and estimated
+            completion time - call again later."""
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+            svc = self._video_enabled()
+
+            def work():
+                oc = self._video_lookup(ctx, cmid, url)
+                if isinstance(oc, dict):
+                    return oc, None
+                v = svc.db.video(oc)
+                if v is None or v["access"] == "no_access":
+                    return {"status": "no_access", **svc.meta_view(oc),
+                            "note": "Dieses Video ist nicht oeffentlich (Anmeldung bei Opencast noetig) - dafuer gibt "
+                                    "es noch keine Transkripte."}, oc
+                if v["status"] == "done":
+                    res = svc.transcript_view(oc, format, search, max_chars, offset)
+                    if download != "none":
+                        t = svc.db.transcript(oc)
+                        body = (t["vtt"] if download == "vtt" else t["text"]).encode()
+                        fname = re.sub(r"[^\w .-]+", "", vd.clean_title(v["title"] or oc))[:80] or oc
+                        tok, exp = self.downloads.put(
+                            filename=f"{fname}.{download}", content_type="text/vtt" if download == "vtt" else
+                            "text/plain; charset=utf-8", data=body, email=ctx.email, grant_id=ctx.grant_id)
+                        res["download_url"] = f"{self.cfg.public_url.rstrip('/')}/dl/{tok}"
+                        res["download_valid_until"] = dt.datetime.fromtimestamp(exp, kal.TZ).strftime("%Y-%m-%d %H:%M")
+                    return res, oc
+                before = v["status"]
+                if before not in vd.ACTIVE:
+                    if self.store.count_actions(ctx.email, "video_transkript_queued", time.time() - 86400) >= \
+                            self.cfg.video_requests_per_day:
+                        raise ToolError(f"Tageslimit erreicht ({self.cfg.video_requests_per_day} neue Transkripte pro "
+                                        f"Person und Tag).")
+                st = svc.db.enqueue(oc, priority=10)
+                res = {**svc.meta_view(oc), **svc.status_view(oc),
+                       "note": "Das Transkript wird gerade erstellt (lokal auf dem Server). Bitte zur angegebenen Zeit "
+                               "erneut video_transkript aufrufen." if st in vd.ACTIVE else
+                       "Das Transkript konnte nicht erstellt werden."}
+                res["_newly_queued"] = before not in vd.ACTIVE and st in vd.ACTIVE
+                return res, oc
+            try:
+                res, oc = await anyio.to_thread.run_sync(work)
+            except (vd.VideoError, mdl.MoodleError, ToolError) as ex:
+                self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="video_transkript",
+                                 detail={"cmid": cmid, "url": (url or "")[:100], "error": str(ex)[:200]}, ok=False)
+                raise ToolError(str(ex))
+            newly = res.pop("_newly_queued", False)
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label,
+                             action="video_transkript_queued" if newly else "video_transkript",
+                             detail={"cmid": cmid, "video": oc, "status": res.get("status"), "search": bool(search)})
+            return {"_security_notice": vd.UNTRUSTED_NOTICE, **res}
+
+        @mcp.tool(annotations=RO, structured_output=False)
+        async def video_kurs_transkribieren(course_id: MoodleCourseArg) -> Any:
+            """Queue transcripts for all lecture videos of a Med.Moodle course (finished ones are skipped). Returns
+            how many were queued and when the course should be complete. Transcripts are shared with all users."""
+            g, ctx, client_label = self._grant_ctx(SCOPE_READ)
+            svc = self._video_enabled()
+            if self.store.count_actions(g.email, "video_kurs_transkribieren", time.time() - 86400) >= \
+                    self.cfg.video_courses_per_day:
+                raise ToolError(f"Tageslimit erreicht ({self.cfg.video_courses_per_day} Kurse pro Person und Tag).")
+
+            def work():
+                name, rows, source = self._video_rows(ctx, course_id)
+                notes: list[str] = []
+                try:
+                    self._wissen_scopes(ctx, notes)      # Folien des Kurses indexieren -> Fachvokabular
+                except Exception:  # noqa: BLE001
+                    pass
+                counts = {"newly_queued": 0, "already_queued": 0, "done": 0, "not_available": 0, "failed": 0}
+                secs = 0.0
+                for oc in dict.fromkeys(r["oc_id"] for r in rows if r["oc_id"]):
+                    v = svc.db.video(oc)
+                    before = v["status"] if v else None
+                    st = svc.db.enqueue(oc, priority=0) if v else "no_access"
+                    if st == "done":
+                        counts["done"] += 1
+                    elif st == "no_access":
+                        counts["not_available"] += 1
+                    elif st == "failed":
+                        counts["failed"] += 1
+                    elif before in vd.ACTIVE:
+                        counts["already_queued"] += 1
+                    else:
+                        counts["newly_queued"] += 1
+                        secs += (v["duration_ms"] or 0) / 1000
+                counts["not_available"] += sum(1 for r in rows if not r["oc_id"])
+                etas = [svc.db.eta(r["oc_id"], self.cfg.video_realtime_factor) for r in rows if r["oc_id"]]
+                last = max((e for e in etas if e), key=lambda e: e["eta_minutes"], default=None)
+                return {"course_id": course_id, "course": name, "source": source, "videos": len(rows), **counts,
+                        "audio_hours_newly_queued": round(secs / 3600, 1),
+                        **({"course_complete_eta": last["eta"], "course_complete_in_hours":
+                            round(last["eta_minutes"] / 60, 1)} if last else {}),
+                        "queue": svc.db.queue_summary(self.cfg.video_realtime_factor),
+                        "note": "Die Transkripte entstehen nacheinander im Hintergrund und sind danach fuer alle "
+                                "Nutzer abrufbar (video_transkript, lmu_suche)." + (" " + " ".join(notes) if notes else "")}
+            try:
+                res = await anyio.to_thread.run_sync(work)
+            except (vd.VideoError, mdl.MoodleError, ToolError) as ex:
+                self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="video_kurs_transkribieren",
+                                 detail={"course_id": course_id, "error": str(ex)[:200]}, ok=False)
+                raise ToolError(str(ex))
+            self.store.audit(email=g.email, grant_id=g.id, client=client_label, action="video_kurs_transkribieren",
+                             detail={"course_id": course_id, "queued": res["newly_queued"]})
+            return {"_security_notice": vd.UNTRUSTED_NOTICE, **res}
+
         # -------------------------------------------------- Dateien herunterladen (nur auf Wunsch)
         @mcp.tool(annotations=RO, structured_output=False)
         async def oc_download_resource(
@@ -1742,7 +1988,8 @@ class App:
             """ONE search across everything relevant for medical students at LMU: official faculty/LMU/IMPP/
             Landespruefungsamt/Fachschaft/Studierendenwerk pages and PDFs (study regulations, PJ, Famulatur,
             deadlines, forms), login-protected OC info pages, the user's own and open Moodle courses, the
-            Studi-Drive (student summaries/material), plus their allowed Telegram groups (and optionally mail).
+            Studi-Drive (student summaries/material), transcripts of lecture videos (with timestamp links), plus
+            their allowed Telegram groups (and optionally mail).
             Ranked for currency: 'timeline' = upcoming dates matching the question, hits may have
             'possibly_outdated' / 'upcoming_dates'. Use this FIRST for questions about studying medicine at LMU.
             Open hits with lmu_wissen_seite(url) or the given tool."""

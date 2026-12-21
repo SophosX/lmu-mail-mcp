@@ -114,6 +114,33 @@ lmumail (PDFs vorher nach /var/lib/lmu-mail-mcp/… kopieren). Sichtbar nur fuer
 Freigegebene: `WissenDB().share("altfragen:<owner>", "<email>")`. Tools `altfragen_suche`, `altfragen_faecher`;
 in `lmu_suche` max. 3 Altfragen-Treffer. Kein Abruf bei docsdocs selbst (AGB: kein Scraping/eigene Clients).
 
+### Kursvideos: Transkripte (`video.py`, `video_worker.py`, seit 2026-12-21)
+Moodle-Kurse verlinken Vorlesungsaufzeichnungen als URL-Aktivitaet oder im Text von Labels/Seiten:
+`cast.itunes.uni-muenchen.de/clips/<code>/vod/online.html` (302 -> `opencast.lmu.de/!v/:<uuid>`),
+`cast.itunes.uni-muenchen.de/vod/clips/<code>/<datei>.mp4` und Tobira-Links `opencast.lmu.de/!v/<key>`. Aufgeloest wird
+ueber Tobira-GraphQL (`opencast.lmu.de/graphql`, ohne Login; nicht oeffentliche Videos -> `no_access`). Tools:
+`video_liste(course_id)`, `video_transkript(cmid|url, format=text|segments, search, max_chars, offset, download)`,
+`video_kurs_transkribieren(course_id)`. Fehlt ein Transkript, wird es eingereiht (Einzelanfrage Prioritaet 10, Kurs 0),
+die Antwort nennt Status und geschaetzte Fertigstellung. **Sichtbarkeit:** alle angemeldeten Personen der Bruecke
+(Betreiber-Entscheidung 2026-12-21), nicht oeffentlich im Web; `video_liste` faellt ohne eigenen Moodle-Zugriff auf
+den zuletzt von jemandem gelesenen Kursstand zurueck. In `lmu_suche` als scope `video` (Abschnitte a ~2,5 min,
+URL = Videoseite mit `?t=12m30s`, das versteht Tobira).
+
+Datenbank `/var/lib/lmu-mail-mcp/video.db`: `videos` (Metadaten + Warteschlange: queued/running/done/failed/no_access,
+Phase download/ready/transcribe, Fortschritt, Fehlversuche mit Backoff 5 min/30 min/2 h), `links` (Kurs, cmid, Name,
+Themenblock, Folien-Module fuers Vokabular), `url_map`, `transcripts` (Segmente, Text mit [mm:ss], VTT, Prompt,
+Modell, Laufzeit, Kosten). Pro opencast-ID nur ein Transkript.
+
+Dienst `lmu-video-worker.service` (User lmumail, nice 19, SCHED_BATCH, Platte idle, max 4 GB): hoechstens 2 Downloads
+gleichzeitig (kleinste mp4, Range-Fortsetzung, Backoff), ffmpeg -> 16 kHz Mono, dann ein Video nach dem anderen.
+Standard lokal **faster-whisper large-v3-turbo int8, greedy, 4 Threads** (gemessen auf den 4 vCPU EPYC 9354P ohne GPU:
+0,38 x Echtzeit; medium int8 beam 5: 0,91 x Echtzeit und schlechter). Fachvokabular: `initial_prompt` (Videotitel,
+Moodle-Name, Kurs, Thema) + `hotwords` (wirken in jedem 30-s-Fenster) aus den Folien-Modulen hinter dem Video im
+selben Themenblock (Text aus der Wissensbasis, also nur, wenn der Kurs indexiert ist). Modell wird bei Bedarf geladen und
+nach 10 min Leerlauf freigegeben. Alternative `video_backend = "openai"` (Schluessel `/etc/lmu-mail-mcp/openai.json`,
+`{"api_key": "..."}`; whisper-1 mit Segmenten, Stuecke a 10 min als mp3, 0,006 USD/min) - derzeit nicht eingerichtet.
+Einschalten/Abschalten: `enable_video` in config.toml.
+
 Rechte nachtraeglich aendern: `lmu-mail-admin set-scopes GRANT_ID [--scopes ...] --reason ...` (wird protokolliert).
 Kein OC-Zugang (keine Medizin) -> Hinweis, neuer Versuch fruehestens nach 6 h. Schalter: `enable_calendar`.
 
@@ -124,6 +151,9 @@ journalctl -u lmu-mail-mcp -f
 lmu-mail-admin stats | grants | audit -n 50 | revoke ID | block EMAIL | delete-user EMAIL
 lmu-mail-admin create-key --email X@campus.lmu.de [--scopes mail:read,mail:organize] [--claude-code]
 lmu-mail-admin health                     # Selbsttest; Timer lmu-mail-health.timer alle 15 min
+systemctl status lmu-video-worker        # Video-Transkripte; journalctl -u lmu-video-worker -f
+sudo -u lmumail /opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.video_worker --status   # Warteschlange, Kosten
+sudo -u lmumail /opt/lmu-mail-mcp/venv/bin/python -m lmu_mail_mcp.video_worker --enqueue URL [--priority 10]
 ```
 Alarme (nur bei Statuswechsel): ntfy `https://ntfy.sustinerin.de/lmu-mail-alerts` (`/etc/lmu-mail-mcp/ntfy.json`).
 Konfiguration: `/etc/lmu-mail-mcp/config.toml` (Vorlage `deploy/config.example.toml`), danach `systemctl restart lmu-mail-mcp`.
@@ -133,11 +163,14 @@ Backup: nicht noetig – DB enthaelt nur verschluesselte, ohnehin widerrufbare V
 `tests/e2e_greenmail.py` – kompletter OAuth-Ablauf + alle Mail-Tools gegen GreenMail (Docker), Anleitung im Kopf der Datei.
 `tests/test_kalender.py` – offline: iCal-Parser, Zeitfilter, WireGuard-/Portal-Parsing, Feed-URL-Pruefung.
 `tests/test_kalender_teilen.py` – offline: geteilte Stundenplaene (Verschluesselung, Freigaben, Passwortwechsel).
+`tests/test_video.py` – offline: Video-Links, Kurs-Erkennung, Warteschlange, Vokabular, Formate, Index, Worker mit Test-mp4.
 
 ## Update
 Root-Helfer bei Aenderung: `install -m 0755 deploy/lmu-wg-helper /usr/local/sbin/` (Units `deploy/lmu-wg-helper.socket`,
 `deploy/lmu-wg-helper@.service` nach `/etc/systemd/system/`, `systemctl enable --now lmu-wg-helper.socket`;
 braucht `wireguard-tools`).
+Video-Worker: `install -m 0644 deploy/lmu-video-worker.service /etc/systemd/system/`, `systemctl daemon-reload`,
+`systemctl enable --now lmu-video-worker`; braucht `ffmpeg` (apt) und `faster-whisper` im venv.
 ```bash
 /opt/lmu-mail-mcp/venv/bin/pip install -r requirements.txt   # Versionen gepinnt
 systemctl restart lmu-mail-mcp && lmu-mail-admin health
