@@ -148,7 +148,11 @@ def jpeg_bytes(img, max_side: int = 1600, quality: int = 82) -> bytes:
 
 
 def _words(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-zäöüß0-9]{3,}", (text or "").lower())}
+    """Woerter ohne Umlaute/Akzente (die Durchgaenge lesen 'ä' mal als 'a') - fuer Vergleiche."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", (text or "").lower().replace("ß", "ss"))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return set(re.findall(r"[a-z0-9]{3,}", t))
 
 
 # --------------------------------------------------------------------------- Folien aus Videos
