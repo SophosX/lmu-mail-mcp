@@ -408,6 +408,24 @@ class Worker:
                 t.join(timeout=30)
 
 
+def reindex_all(cfg: Config) -> int:
+    """Alle fertigen Transkripte mit dem aktuellen Kurs-/Namensstand neu indexieren (z. B. nach Kurs-Erkennung)."""
+    from .wissen import WissenDB
+    db = vd.VideoDB(cfg.video_db_path)
+    wissen = WissenDB(cfg.wissen_db_path)
+    n = 0
+    for t in db.q("SELECT t.oc_id, t.segments, v.title, v.series, v.created FROM transcripts t "
+                  "JOIN videos v ON v.oc_id = t.oc_id"):
+        links = db.links_for(t["oc_id"])
+        link = links[0] if links else None
+        vd.index_transcript(wissen, t["oc_id"], json.loads(t["segments"]),
+                            course=(link["course_name"] if link else "") or (t["series"] or ""),
+                            name=(link["name"] if link else "") or "", title=t["title"] or "",
+                            recorded=vd.recorded_date(t["title"] or "", t["created"] or ""))
+        n += 1
+    return n
+
+
 def _single_instance(work: Path):
     work.mkdir(parents=True, exist_ok=True)
     fh = open(work / ".worker.lock", "w")
@@ -424,6 +442,7 @@ def main() -> None:
     ap.add_argument("--enqueue", metavar="URL", help="Video-Link einreihen (cast.itunes/opencast)")
     ap.add_argument("--priority", type=int, default=0)
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--reindex", action="store_true", help="alle Transkripte neu in die Wissensbasis schreiben")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     for noisy in ("faster_whisper", "httpx", "huggingface_hub"):
@@ -439,6 +458,9 @@ def main() -> None:
             print(oc, svc.db.enqueue(oc, args.priority), json.dumps(svc.status_view(oc), ensure_ascii=False))
         if args.status:
             print(json.dumps({**svc.db.stats(), **svc.db.queue_summary(cfg.video_realtime_factor)}, ensure_ascii=False))
+        return
+    if args.reindex:
+        print(reindex_all(cfg), "Transkripte neu indexiert")
         return
     if not cfg.enable_video:
         log.info("Video-Transkripte sind abgeschaltet (enable_video=false).")
