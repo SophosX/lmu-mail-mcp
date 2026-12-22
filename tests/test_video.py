@@ -286,6 +286,22 @@ def _sine_wav(path: Path, seconds: float) -> None:
                     "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(path)], check=True)
 
 
+def test_split_points():
+    import numpy as np
+    from lmu_mail_mcp import video_worker as vw
+    sr = 16000
+    rng = np.random.default_rng(1)
+    audio = (rng.standard_normal(100 * sr) * 0.3).astype(np.float32)
+    for q in (25, 52, 80):                                # Sprechpausen
+        audio[q * sr: q * sr + sr] = 0
+    cuts = vw.split_points(audio, sr, chunk_s=30, search_s=10)
+    assert cuts[0] == 0 and cuts[-1] == len(audio)
+    assert all(0 < b - a <= 30 * sr for a, b in zip(cuts, cuts[1:]))
+    assert [round(c / sr) for c in cuts[1:-1]] == [25, 52, 80] or all(
+        any(q * sr <= c <= q * sr + sr for q in (25, 52, 80)) for c in cuts[1:-1])
+    assert vw.split_points(audio[: 20 * sr], sr, chunk_s=30) == [0, 20 * sr]
+
+
 def test_openai_chunks():
     if not shutil.which("ffmpeg"):
         print("  (ffmpeg fehlt - uebersprungen)")
@@ -509,6 +525,18 @@ def test_worker_slides_backlog():
         assert vd.parse_ts("1:02:03") == 3723 and vd.parse_ts("12m30s") == 750 and vd.parse_ts("x") is None
 
 
+def test_slides_crash_lock():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = vd.VideoDB(str(Path(tmp) / "video.db"))
+        with db._lock:
+            db.db.execute("INSERT INTO slides (oc_id, status, attempts) VALUES ('a', 'running', 1), ('b', 'running', 2)")
+        assert db.reset_slides() == 2
+        assert db.slides("a")["status"] == "queued"
+        b = db.slides("b")
+        assert b["status"] == "failed" and b["error"].startswith("Abbruch")
+        assert db.request_slides("b", priority=10) == "failed"   # Anfrage startet keinen neuen Absturz
+
+
 def test_pick_slide_track():
     tr = [{"uri": "https://a/854.mp4", "flavor": "presenter/delivery", "mimetype": "video/mp4", "resolution": [854, 480]},
           {"uri": "https://a/1280.mp4", "flavor": "presenter/delivery", "mimetype": "video/mp4", "resolution": [1280, 720]},
@@ -575,6 +603,20 @@ def test_medien_files():
         row = db.claim()
         res = md.process_file(db, wdb, row, tmp / "work")
         assert res["pages"] == 3 and db.file(url)["status"] == "done"
+        # Absturz waehrend der Auswertung (z. B. Speichergrenze): einmal neu, beim zweiten Mal gesperrt
+        url2 = url.replace("folien.pdf", "gross.pdf")
+        cp2 = tmp / "kopie2.pdf"
+        shutil.copy(src, cp2)
+        assert db.put(url2, cp2, doc_url=doc, scope="moodle:7", title="Kurs › Gross", filename="gross.pdf",
+                      timemodified=5)
+        assert db.claim()["url"] == url2 and db.reset_running() == 1
+        assert db.file(url2)["status"] == "queued" and db.file(url2)["attempts"] == 1
+        assert db.claim()["url"] == url2 and db.reset_running() == 1
+        f2 = db.file(url2)
+        assert f2["status"] == "failed" and f2["error"].startswith("Abbruch") and db.claim() is None
+        db.request(url2)                                   # Anfrage hebt die Sperre nach Absturz nicht auf
+        assert db.file(url2)["status"] == "failed"
+        db.remove(url2)
         # ohne eigene Texte/Bildtexte kein '#medien'-Eintrag noetig; Aufraeumen, wenn der Moodle-Eintrag weg ist
         with wdb._lock:
             wdb.db.execute("DELETE FROM docs WHERE url=?", (doc,))

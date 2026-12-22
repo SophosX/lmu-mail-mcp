@@ -46,6 +46,8 @@ MEDIA_SUFFIX = "#medien"
 MIN_IMG_PX = 120            # kleinere Bilder (Symbole, Aufzaehlungszeichen) weglassen
 MIN_IMG_AREA = 40_000
 MAX_IMAGES = 400
+MAX_IMG_PIXELS = 40_000_000   # groessere eingebettete Bilder nicht dekodieren (Speicher)
+CRASH_ABORT = "Abbruch: Absturz/Speichergrenze waehrend der Auswertung"
 
 
 class MediaError(Exception):
@@ -269,7 +271,8 @@ def extract_slides(video: str | Path, out_dir: str | Path, fps: float = 1.0, sto
             o.paste((255, 255, 255), mask=m)
         items.append({"start": round(s["start"], 1), "end": round(s["end"], 1),
                       "times": [[round(a, 1), round(b, 1)] for a, b in s["times"]], "text": ocr(o, thorough=True),
-                      "_img": img})
+                      "_img": (jpeg_bytes(img, max_side=1920, quality=82), img.width, img.height)})
+        del img, o
     # Aufbau-Folien: steckt der Text einer Folie fast ganz in der direkt folgenden, nur die vollstaendige behalten
     merged: list[dict] = []
     for it in items:
@@ -288,10 +291,10 @@ def extract_slides(video: str | Path, out_dir: str | Path, fps: float = 1.0, sto
     if len(merged) <= 2 and not any(len(x["text"]) > 20 for x in merged):
         merged, note = [], note or "keine Folien erkannt"
     for i, it in enumerate(merged, 1):
-        img = it.pop("_img")
+        jpg, w, h = it.pop("_img")
         name = f"f{i:03d}.jpg"
-        (tmp / name).write_bytes(jpeg_bytes(img, max_side=1920, quality=82))
-        it.update({"n": i, "img": name, "w": img.width, "h": img.height})
+        (tmp / name).write_bytes(jpg)
+        it.update({"n": i, "img": name, "w": w, "h": h})
     for it in items:
         it.pop("_img", None)
     shutil.rmtree(out, ignore_errors=True)
@@ -421,6 +424,8 @@ def extract_images(pdf: str | Path, out_dir: str | Path, max_images: int = MAX_I
                     cover = max(0.0, (right - left) * (top - bottom)) / max(1.0, pw * ph)
                     if cover > 0.92 and text_len < 40:          # Scan-Seite: Text kommt aus der Seiten-OCR
                         continue
+                    if w * h > MAX_IMG_PIXELS:                  # Riesenbild: nicht dekodieren (Speicher)
+                        continue
                     img = obj.get_bitmap(render=False).to_pil()
                 except Exception:  # noqa: BLE001 - exotische Kodierung: Bild auslassen
                     continue
@@ -428,10 +433,15 @@ def extract_images(pdf: str | Path, out_dir: str | Path, max_images: int = MAX_I
                 if key in found:
                     if i + 1 not in found[key]["pages"]:
                         found[key]["pages"].append(i + 1)
+                    del img
                     continue
                 if len(order) >= max_images:
+                    del img
                     continue
-                found[key] = {"sha": key, "pages": [i + 1], "w": w, "h": h, "_img": img}
+                # sofort verkleinert schreiben: nie alle Bilder in voller Groesse gleichzeitig im Speicher
+                (out / f"{key}.jpg").write_bytes(jpeg_bytes(img, max_side=1600, quality=84))
+                del img
+                found[key] = {"sha": key, "pages": [i + 1], "w": w, "h": h}
                 order.append(key)
             pg.close()
     finally:
@@ -439,13 +449,11 @@ def extract_images(pdf: str | Path, out_dir: str | Path, max_images: int = MAX_I
     items = []
     for key in order:
         it = found[key]
-        if len(it["pages"]) >= 3:                          # Logo/Hintergrund/Fusszeile
-            continue
         name = f"{key}.jpg"
-        (out / name).write_bytes(jpeg_bytes(it.pop("_img"), max_side=1600, quality=84))
+        if len(it["pages"]) >= 3:                          # Logo/Hintergrund/Fusszeile
+            (out / name).unlink(missing_ok=True)
+            continue
         items.append({**it, "path": name})
-    for it in found.values():
-        it.pop("_img", None)
     items.sort(key=lambda x: (x["pages"][0], order.index(x["sha"])))
     for n, it in enumerate(items, 1):
         it["n"] = n
@@ -538,8 +546,9 @@ class MedienDB:
         return self.one("SELECT 1 FROM files WHERE (url=? OR doc_url=?) AND path IS NOT NULL LIMIT 1", (u, u)) is not None
 
     def request(self, url: str) -> None:
+        # nach Absturz (Speicher) gesperrte Dateien bleiben gesperrt, sonst faengt der Absturz von vorn an
         self.x("UPDATE files SET priority=10, attempts=0, status=CASE WHEN status='failed' THEN 'queued' ELSE status "
-               "END WHERE url=? AND status!='done'", (norm_url(url),))
+               "END WHERE url=? AND status!='done' AND COALESCE(error,'') NOT LIKE 'Abbruch%'", (norm_url(url),))
 
     # -- Warteschlange (Hintergrund-Dienst)
     def claim(self) -> sqlite3.Row | None:
@@ -547,18 +556,23 @@ class MedienDB:
             r = self.db.execute("SELECT * FROM files WHERE status='queued' AND path IS NOT NULL "
                                 "ORDER BY priority DESC, cached LIMIT 1").fetchone()
             if r:
-                self.db.execute("UPDATE files SET status='running' WHERE url=?", (r["url"],))
+                self.db.execute("UPDATE files SET status='running', attempts=attempts+1 WHERE url=?", (r["url"],))
             return r
 
-    def reset_running(self) -> int:
-        return self.x("UPDATE files SET status='queued' WHERE status='running'")
+    def reset_running(self, max_crashes: int = 2) -> int:
+        """Nach Neustart: unterbrochene Auswertungen zurueck in die Warteschlange; wer schon beim
+        max_crashes-ten Versuch war (Absturz, z. B. Speichergrenze), wird gesperrt statt endlos neu begonnen."""
+        return self.x("UPDATE files SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'queued' END, "
+                      "error=CASE WHEN attempts>=? THEN ? ELSE error END, priority=0 WHERE status='running'",
+                      (max_crashes, max_crashes, CRASH_ABORT))
 
     def done(self, url: str, *, pdf_path: str | None, pages: int, images: list[dict]) -> None:
         self.x("UPDATE files SET status='done', priority=0, error=NULL, pdf_path=?, pages=?, images=?, processed=? "
                "WHERE url=?", (pdf_path, pages, json.dumps(images, ensure_ascii=False), time.time(), url))
 
     def fail(self, url: str, error: str, max_attempts: int = 3) -> None:
-        self.x("UPDATE files SET attempts=attempts+1, error=?, status=CASE WHEN attempts+1>=? THEN 'failed' "
+        # attempts zaehlt claim() schon hoch
+        self.x("UPDATE files SET attempts=MAX(attempts, 1), error=?, status=CASE WHEN MAX(attempts, 1)>=? THEN 'failed' "
                "ELSE 'queued' END, priority=0 WHERE url=?", (error[:300], max_attempts, url))
 
     def remove(self, url: str) -> None:

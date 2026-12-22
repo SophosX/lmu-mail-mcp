@@ -117,6 +117,28 @@ def load_wav(path: Path):
         return np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
 
 
+CHUNK_S = 900          # Ton stueckweise transkribieren: Merkmale brauchen ~47 MB je Minute (72 min -> > 3 GB)
+CHUNK_SEARCH_S = 60    # Schnitt an der leisesten Stelle in den letzten 60 s vor der Grenze
+
+
+def split_points(audio, sr: int = 16000, chunk_s: float = CHUNK_S, search_s: float = CHUNK_SEARCH_S) -> list[int]:
+    """Schnittstellen (Samples) fuer Stuecke <= chunk_s, je an der leisesten 0,5-s-Stelle vor der Grenze
+    (Sprechpause), damit kein Wort zerschnitten wird. -> [0, ..., len(audio)]"""
+    import numpy as np
+    n, step = len(audio), sr // 10                       # 100-ms-Raster
+    cuts, start = [0], 0
+    while n - start > chunk_s * sr:
+        hi = start + int(chunk_s * sr)
+        lo = max(start + sr, hi - int(search_s * sr))
+        frames = audio[lo:hi][: (hi - lo) // step * step].reshape(-1, step)
+        rms = np.sqrt((frames ** 2).mean(axis=1))
+        win = np.convolve(rms, np.ones(5), "valid")          # 0,5 s gleitend
+        start = lo + (int(win.argmin()) + 2) * step if len(win) else hi
+        cuts.append(start)
+    cuts.append(n)
+    return cuts
+
+
 # --------------------------------------------------------------------------- Transkription
 
 class LocalBackend:
@@ -151,16 +173,22 @@ class LocalBackend:
 
     def transcribe(self, wav: Path, prompt: str, hotwords: str, duration: float, progress) -> tuple[list[list], float]:
         audio = load_wav(wav)
-        segs, _info = self._get().transcribe(audio, language="de", vad_filter=True, initial_prompt=prompt or None,
-                                            hotwords=hotwords or None, beam_size=self.cfg.video_beam_size)
+        cuts = split_points(audio)
         out, last = [], 0.0
-        for s in segs:
-            txt = s.text.strip()
-            if txt:
-                out.append([round(s.start, 2), round(s.end, 2), txt])
-            if time.time() - last > 10:
-                progress(s.end / duration if duration else 0)
-                last = time.time()
+        for a, b in zip(cuts, cuts[1:]):                 # Stuecke <= 15 min: Speicher bleibt begrenzt
+            off = a / 16000
+            segs, _info = self._get().transcribe(audio[a:b], language="de", vad_filter=True,
+                                                initial_prompt=prompt or None, hotwords=hotwords or None,
+                                                beam_size=self.cfg.video_beam_size)
+            for s in segs:
+                txt = s.text.strip()
+                if txt:
+                    out.append([round(off + s.start, 2), round(off + s.end, 2), txt])
+                if time.time() - last > 10:
+                    progress((off + s.end) / duration if duration else 0)
+                    last = time.time()
+            del segs
+            gc.collect()
         self._last_used = time.time()
         return out, 0.0
 

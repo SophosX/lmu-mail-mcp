@@ -772,7 +772,8 @@ class VideoDB:
         r = self.slides(oc_id)
         if r and r["status"] in ("done", "running"):
             return r["status"]
-        if r and r["status"] == "failed" and r["attempts"] >= 3 and priority < 10:
+        if r and r["status"] == "failed" and (r["attempts"] >= 3 and priority < 10
+                                               or (r["error"] or "").startswith("Abbruch")):
             return "failed"
         self.x("INSERT INTO slides (oc_id, status, priority) VALUES (?, 'queued', ?) ON CONFLICT(oc_id) DO UPDATE SET "
                "status='queued', priority=MAX(priority, excluded.priority), next_try=NULL, "
@@ -791,7 +792,7 @@ class VideoDB:
                                 "AND v.access='ok' ORDER BY s.priority DESC, v.queued_at LIMIT 1",
                                 (min_priority, now)).fetchone()
             if r:
-                self.db.execute("UPDATE slides SET status='running' WHERE oc_id=?", (r["oc_id"],))
+                self.db.execute("UPDATE slides SET status='running', attempts=attempts+1 WHERE oc_id=?", (r["oc_id"],))
             return r
 
     def save_slides(self, oc_id: str, items: list[dict], *, wall_s: float, track: str, note: str) -> None:
@@ -802,15 +803,18 @@ class VideoDB:
 
     def fail_slides(self, oc_id: str, error: str, final: bool = False) -> str:
         r = self.slides(oc_id)
-        attempts = (r["attempts"] if r else 0) + 1
+        attempts = max(1, r["attempts"] if r else 1)        # claim_slides zaehlt schon hoch
         st = "failed" if final or attempts >= 3 else "queued"
         delay = (300, 1800, 7200)[min(attempts - 1, 2)]
         self.x("UPDATE slides SET status=?, attempts=?, error=?, next_try=? WHERE oc_id=?",
                (st, attempts, error[:300], time.time() + delay, oc_id))
         return st
 
-    def reset_slides(self) -> int:
-        return self.x("UPDATE slides SET status='queued' WHERE status='running'")
+    def reset_slides(self, max_crashes: int = 2) -> int:
+        """Nach Neustart; nach max_crashes Abbruechen (Absturz, Speichergrenze) gesperrt statt endlos neu."""
+        return self.x("UPDATE slides SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'queued' END, "
+                      "error=CASE WHEN attempts>=? THEN 'Abbruch: Absturz/Speichergrenze waehrend der Folien' "
+                      "ELSE error END WHERE status='running'", (max_crashes, max_crashes))
 
     def stats(self) -> dict:
         r = self.one("SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) d, COALESCE(SUM(wall_s),0) w, "
