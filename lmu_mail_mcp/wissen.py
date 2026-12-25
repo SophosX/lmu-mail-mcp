@@ -1207,6 +1207,11 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
                         parts.append(text or "")
                     except Exception:
                         pass
+            # Interaktive Lektionen (H5P): Inhalt nur auf ausdruecklichen Aufruf laden (siehe h5p.py)
+            if m.get("modname") == "hvp":
+                if _h5p_doc(db, moodle, ctx, cid, sid, url, mtitle, parts, force=url == fetch_url):
+                    changed += 1
+                continue
             pidx = next((f for f in fl if f.get("filename") == "index.html"), None) if m.get("modname") == "page" else None
             lastmod = str(pidx.get("timemodified")) if pidx else ""
             # Datei-Ressourcen: Text der Datei(en) im Eintrag selbst speichern - so liefern Suche und
@@ -1305,6 +1310,56 @@ def index_moodle_course(db: WissenDB, moodle, ctx, course: dict, *, max_files: i
     if prune:
         db.run(sid, finished=time.time(), pages=files, changed=changed, errors=0, note=f"{cname[:80]} | {removed} entfernt")
     return {"course_id": cid, "changed": changed, "files": files}
+
+
+def _h5p_doc(db: WissenDB, moodle, ctx, cid: int, sid: str, url: str, title: str, parts: list[str], *,
+             force: bool) -> bool:
+    """Eintrag einer H5P-Lektion; geladener Inhalt bleibt bei normalen Indexlaeufen erhalten. -> geaendert?"""
+    from . import h5p
+    old = db.get(url)
+    if old and (old["lastmod"] or "").startswith(h5p.STAMP):
+        age = time.time() - float(old["lastmod"][len(h5p.STAMP):] or 0)
+        if not force or age < h5p.MAX_AGE_S:
+            db.touch(url)
+            return False
+    web = getattr(moodle, "web", None)
+    if not force or web is None:
+        return db.upsert(url=url, scope=moodle_doc_scope(cid, "\n\n".join(parts)), source=sid, title=title, kind="moodle",
+                         text="\n\n".join(parts + ["Interaktive Lektion (H5P): Der Inhalt wird beim Oeffnen mit "
+                                                   "lmu_wissen_seite(url) geladen."]))
+    try:
+        d = h5p.fetch(web, ctx, url)
+    except h5p.H5PError as ex:
+        log.warning("H5P-Lektion %s: %s", url[-40:], ex)
+        if old and (old["lastmod"] or "").startswith(h5p.STAMP):
+            db.touch(url)
+            return False
+        return db.upsert(url=url, scope=moodle_doc_scope(cid, "\n\n".join(parts)), source=sid, title=title, kind="moodle",
+                         text="\n\n".join(parts + [f"Interaktive Lektion (H5P), Inhalt gerade nicht ladbar: {ex}"]))
+    body = [*parts, f"Interaktive Lektion ({d['library'] or 'H5P'}): {d['title']}".rstrip(": ")]
+    if d["videos"]:
+        body.append("Videos/Ton in der Lektion:\n" + "\n".join(d["videos"]))
+    body.append(d["text"])
+    text = "\n\n".join(b for b in body if b)
+    scope = moodle_doc_scope(cid, text)
+    changed = db.upsert(url=url, scope=scope, source=sid, title=title, text=text, kind="moodle",
+                        lastmod=f"{h5p.STAMP}{time.time():.0f}")
+    if MEDIA is not None and any(d["images"]):
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix=".pdf", dir=str(MEDIA.cache_dir.parent))
+        os.close(fd)
+        os.unlink(tmp)
+        try:
+            h5p.images_pdf(d["images"], tmp)
+            name = re.sub(r"[^\w .-]+", " ", title.rsplit(" › ", 1)[-1]).strip()[:80] or "Lektion"
+            if not media_store(url, tmp, doc_url=url, scope=scope, title=title, filename=f"{name} (Bilder).pdf",
+                               stamp=int(time.time()), text=text) and os.path.exists(tmp):
+                os.unlink(tmp)
+        except Exception:  # noqa: BLE001 - Bilder sind Beiwerk
+            log.exception("H5P-Bilder %s nicht ablegbar", url[-40:])
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    return changed
 
 
 def course_stale(db: WissenDB, cid: int, max_age_s: float) -> bool:

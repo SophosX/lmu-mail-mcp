@@ -104,7 +104,7 @@ def assess(row: dict, text: str, today: dt.date | None = None, intent: bool = Fa
     factor, notes = 1.0, []
 
     # Zusammenfassungen/Lernmaterial und Vorlesungsaufzeichnungen altern nicht mit dem Semester
-    material = row.get("source") in ("studi-drive", "medien:drive") or row.get("scope") == "video"
+    material = row.get("source") in ("studi-drive", "medien:drive") or (row.get("scope") or "").startswith("video")
     if not legal and not upcoming and not material:
         # A) Titel/Dateiname: nur vergangene Semester oder Jahre
         sems = semesters_in(title)

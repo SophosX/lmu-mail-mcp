@@ -138,6 +138,8 @@ class Config:
     enable_video: bool = True
     video_db_path: str = "/var/lib/lmu-mail-mcp/video.db"
     video_work_dir: str = "/var/lib/lmu-mail-mcp/video-work"
+    video_inbox_dir: str = "/var/lib/lmu-mail-mcp/video-eingang"   # Videos mit Anmeldung (opencast.py), bis transkribiert
+    video_inbox_max_gb: float = 25.0
     video_models_dir: str = "/var/lib/lmu-mail-mcp/models/whisper"
     video_backend: str = "local"            # local (faster-whisper) | openai (Schluessel in /etc/lmu-mail-mcp/openai.json)
     video_model: str = "large-v3-turbo"

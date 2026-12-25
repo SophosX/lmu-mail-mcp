@@ -84,7 +84,8 @@ def hybrid_search(db, query: str, scopes: list[str], *, limit: int = 8, source: 
     by_id = db.rows_by_id(ids)
     for rank, v in enumerate(vec):
         row = by_id.get(v["doc_id"])
-        if not row or (source and row["source"] != source):
+        # scope hier noch einmal pruefen: die Vektoren tragen den Bereich vom Zeitpunkt ihrer Berechnung
+        if not row or row["scope"] not in scopes or (source and row["source"] != source):
             continue
         url = row["url"]
         if url not in fts_urls and v["score"] < top - vec_rel:

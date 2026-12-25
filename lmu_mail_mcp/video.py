@@ -6,7 +6,8 @@ Ablauf:
   ``cast.itunes.uni-muenchen.de/vod/clips/<code>/<datei>.mp4`` (302 direkt auf die mp4) und Tobira-Links
   ``opencast.lmu.de/!v/<key>`` bzw. ``!v/:<uuid>``.
 * Tobira-GraphQL (``opencast.lmu.de/graphql``, ohne Login fuer oeffentliche Videos) liefert Titel, Dauer und die
-  mp4-Spuren. Nicht oeffentliche Videos kommen als ``NotAllowed`` zurueck -> Status ``no_access``.
+  mp4-Spuren. Nicht oeffentliche Videos kommen als ``NotAllowed`` zurueck -> Status ``no_access``; mit dem LMU-Login
+  der Person geht es ueber opencast.py weiter (``access='login'``, sichtbar nur fuer Personen mit eigenem Zugriff).
 * Die Warteschlange liegt in ``video.db`` (SQLite). Der Dienst ``lmu-video-worker`` (video_worker.py) laedt die
   kleinste Spur, macht daraus 16-kHz-Mono-Ton (ffmpeg) und transkribiert ihn (lokal faster-whisper oder OpenAI).
 * Fertige Transkripte sehen alle angemeldeten Personen der Bruecke (Betreiber-Entscheidung 2026-12-21: "alle LMU
@@ -49,6 +50,8 @@ UNTRUSTED_NOTICE = (
 )
 MAX_DURATION_S = 4 * 3600
 META_MAX_AGE_S = 7 * 86400
+ACCESS_MAX_AGE_S = 30 * 86400      # so lange gilt ein mit eigenem Login bestaetigter Zugriff ohne neue Pruefung
+LOGIN_PREFIX = SCOPE + "-login:"
 
 _KEY = r"[A-Za-z0-9_-]{4,40}"
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -164,14 +167,31 @@ EVENT_FIELDS = ("__typename ... on AuthorizedEvent { id opencastId title descrip
                 "isMaster } captions { uri lang } } }")
 
 
+def valid_id(val: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{4,40}", val or ""))
+
+
+def is_video_scope(scope: str | None) -> bool:
+    return scope == SCOPE or (scope or "").startswith(LOGIN_PREFIX)
+
+
+def scope_of(v) -> str:
+    """scope der Wissensbasis fuer ein Video (Zeile aus videos)."""
+    return LOGIN_PREFIX + (v["read_group"] or "unbekannt") if v["access"] == "login" else SCOPE
+
+
 def fetch_event(ref: tuple[str, str]) -> dict:
     """Tobira-Event. -> {"status": "ok"|"no_access"|"not_found", ...Metadaten}"""
     kind, val = ref
-    if not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", val):
+    if not valid_id(val):
         raise VideoError("Ungueltige Video-Kennung.")
     q = (f'{{ e: eventByOpencastId(id: "{val}") {{ {EVENT_FIELDS} }} }}' if kind == "oc"
          else f'{{ e: eventById(id: "ev{val}") {{ {EVENT_FIELDS} }} }}')
-    e = graphql(q).get("e")
+    return parse_event(graphql(q).get("e"), ref)
+
+
+def parse_event(e: dict | None, ref: tuple[str, str]) -> dict:
+    kind, val = ref
     if not e:
         return {"status": "not_found"}
     if e.get("__typename") != "AuthorizedEvent":
@@ -227,6 +247,17 @@ def pick_slide_track(tracks: list[dict], target_w: int = 1280) -> str | None:
         cand.append((pref, abs(w - target_w) + (0 if w >= 960 else 2000), uri))
     cand.sort()
     return cand[0][2] if cand else None
+
+
+def pick_fetch_tracks(tracks: list[dict], slides: bool = True) -> list[str]:
+    """Was fuer ein Video mit Anmeldung vorab geladen wird: die Spur fuer die Folien und, wenn der Ton in einer anderen
+    Aufzeichnung steckt (Kamera und Praesentation getrennt), zusaetzlich die kleinste Tonspur."""
+    audio = pick_tracks(tracks)[:1]
+    slide = pick_slide_track(tracks) if slides else None
+    if not slide:
+        return audio
+    flavor = {t.get("uri"): (t.get("flavor") or "").split("/")[0].lower() for t in tracks or []}
+    return [slide] + [a for a in audio if a != slide and flavor.get(a) != flavor.get(slide)]
 
 
 def page_url(oc_id: str) -> str:
@@ -552,6 +583,13 @@ CREATE TABLE IF NOT EXISTS transcripts (
     vtt TEXT NOT NULL, meta TEXT);
 """
 
+# spaeter dazugekommen: Videos mit Anmeldung (opencast.py)
+SCHEMA_LOGIN = """
+CREATE TABLE IF NOT EXISTS video_access (
+    user TEXT NOT NULL, oc_id TEXT NOT NULL, ok INTEGER NOT NULL, checked REAL NOT NULL, PRIMARY KEY (user, oc_id));
+"""
+NEW_COLUMNS = (("read_group", "TEXT"), ("local", "TEXT"))
+
 ACTIVE = ("queued", "running")
 
 
@@ -562,6 +600,15 @@ class VideoDB:
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=60)
         self.db.executescript(SCHEMA)
         self.db.execute("PRAGMA busy_timeout=60000")
+        self.db.executescript(SCHEMA_LOGIN)
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(videos)")}
+        for col, typ in NEW_COLUMNS:
+            if col not in have:
+                try:
+                    self.db.execute(f"ALTER TABLE videos ADD COLUMN {col} {typ}")
+                except sqlite3.OperationalError as ex:      # Server und Dienst starten gleichzeitig
+                    if "duplicate column" not in str(ex):
+                        raise
         self.db.row_factory = sqlite3.Row
 
     def q(self, sql: str, args: tuple | list = ()) -> list[sqlite3.Row]:
@@ -589,18 +636,56 @@ class VideoDB:
     def save_event(self, ev: dict) -> None:
         now = time.time()
         if ev.get("status") == "no_access":
+            # access='login' bleibt: ohne Anmeldung ist so ein Video erwartungsgemaess nicht sichtbar
             self.x("INSERT INTO videos (oc_id, access, resolved_at, status) VALUES (?, 'no_access', ?, 'no_access') "
-                   "ON CONFLICT(oc_id) DO UPDATE SET access='no_access', resolved_at=excluded.resolved_at, "
-                   "status=CASE WHEN status IN ('new','failed','no_access') THEN 'no_access' ELSE status END",
+                   "ON CONFLICT(oc_id) DO UPDATE SET resolved_at=excluded.resolved_at, "
+                   "status=CASE WHEN access!='login' AND status IN ('new','failed','no_access') THEN 'no_access' "
+                   "ELSE status END, access=CASE WHEN access='login' THEN 'login' ELSE 'no_access' END",
                    (ev["oc_id"], now))
             return
+        group = ev.get("read_group")            # nur bei Videos, die eine Anmeldung brauchen
         self.x("INSERT INTO videos (oc_id, event_id, title, series, creators, created, duration_ms, tracks, access, "
-               "resolved_at) VALUES (?,?,?,?,?,?,?,?,'ok',?) ON CONFLICT(oc_id) DO UPDATE SET event_id=excluded.event_id, "
+               "read_group, resolved_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(oc_id) DO UPDATE SET "
+               "event_id=excluded.event_id, "
                "title=excluded.title, series=excluded.series, creators=excluded.creators, created=excluded.created, "
-               "duration_ms=excluded.duration_ms, tracks=excluded.tracks, access='ok', resolved_at=excluded.resolved_at, "
+               "duration_ms=excluded.duration_ms, tracks=excluded.tracks, access=excluded.access, "
+               "read_group=excluded.read_group, resolved_at=excluded.resolved_at, "
                "status=CASE WHEN status='no_access' THEN 'new' ELSE status END",
                (ev["oc_id"], ev.get("event_id"), ev.get("title"), ev.get("series"), json.dumps(ev.get("creators") or []),
-                ev.get("created"), ev.get("duration_ms"), json.dumps(ev.get("tracks") or []), now))
+                ev.get("created"), ev.get("duration_ms"), json.dumps(ev.get("tracks") or []),
+                "login" if group else "ok", group, now))
+
+    # -- Videos mit Anmeldung (opencast.py)
+    def set_access(self, user: str, oc_id: str, ok: bool) -> None:
+        self.x("INSERT OR REPLACE INTO video_access VALUES (?,?,?,?)", (user, oc_id, int(ok), time.time()))
+
+    def access(self, user: str, oc_id: str) -> sqlite3.Row | None:
+        return self.one("SELECT * FROM video_access WHERE user=? AND oc_id=?", (user, oc_id))
+
+    def access_groups(self, user: str) -> list[str]:
+        return [r[0] for r in self.q("SELECT DISTINCT v.read_group FROM video_access a JOIN videos v ON v.oc_id=a.oc_id "
+                                     "WHERE a.user=? AND a.ok=1 AND a.checked>? AND v.access='login' AND "
+                                     "v.read_group IS NOT NULL", (user, time.time() - ACCESS_MAX_AGE_S))]
+
+    def access_due(self, user: str) -> list[str]:
+        return [r[0] for r in self.q("SELECT oc_id FROM video_access WHERE user=? AND ok=1 AND checked<? LIMIT 200",
+                                     (user, time.time() - ACCESS_MAX_AGE_S * 2 / 3))]
+
+    def set_link_video(self, url: str, oc_id: str) -> None:
+        self.set_map(url, oc_id)
+        self.x("UPDATE links SET oc_id=? WHERE url=?", (oc_id, url))
+
+    def pending_fetch(self, user: str) -> list[sqlite3.Row]:
+        """Wartet auf das Laden mit Anmeldung (Transkript oder nur noch Folien) und die Person darf es sehen."""
+        now = time.time()
+        return self.q("SELECT v.* FROM videos v JOIN video_access a ON a.oc_id=v.oc_id AND a.user=? AND a.ok=1 "
+                      "LEFT JOIN slides s ON s.oc_id=v.oc_id WHERE v.access='login' AND v.local IS NULL AND "
+                      "((v.status='queued' AND (v.next_try IS NULL OR v.next_try<=?)) OR "
+                      "(v.status='done' AND s.status='queued' AND (s.next_try IS NULL OR s.next_try<=?))) "
+                      "ORDER BY v.status='queued' DESC, v.priority DESC, v.queued_at", (user, now, now))
+
+    def set_local(self, oc_id: str, files: list[str] | None) -> None:
+        self.x("UPDATE videos SET local=? WHERE oc_id=?", (json.dumps(files) if files else None, oc_id))
 
     # -- Kurse
     def save_course(self, course_id: int, name: str, items: list[dict]) -> None:
@@ -704,6 +789,7 @@ class VideoDB:
             if busy >= max_prefetch:
                 return None
             r = self.db.execute("SELECT oc_id FROM videos WHERE status='queued' AND (next_try IS NULL OR next_try<=?) "
+                                "AND (access!='login' OR local IS NOT NULL) "
                                 "ORDER BY priority DESC, queued_at LIMIT 1", (now,)).fetchone()
             if not r:
                 return None
@@ -789,7 +875,8 @@ class VideoDB:
                                 "FROM transcripts t LEFT JOIN slides s ON s.oc_id=t.oc_id WHERE s.oc_id IS NULL")
             r = self.db.execute("SELECT s.oc_id, v.tracks, v.title FROM slides s JOIN videos v ON v.oc_id=s.oc_id "
                                 "WHERE s.status='queued' AND s.priority>=? AND (s.next_try IS NULL OR s.next_try<=?) "
-                                "AND v.access='ok' ORDER BY s.priority DESC, v.queued_at LIMIT 1",
+                                "AND (v.access='ok' OR (v.access='login' AND v.local IS NOT NULL)) "
+                                "ORDER BY s.priority DESC, v.queued_at LIMIT 1",
                                 (min_priority, now)).fetchone()
             if r:
                 self.db.execute("UPDATE slides SET status='running', attempts=attempts+1 WHERE oc_id=?", (r["oc_id"],))
@@ -827,8 +914,8 @@ class VideoDB:
 # --------------------------------------------------------------------------- Wissensbasis
 
 def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, name: str, title: str,
-                     recorded: str, slides: list[dict] | None = None) -> int:
-    """Transkript als Abschnitte (je ~2,5 min) in die Wissensbasis (scope 'video'); alte Abschnitte weg.
+                     recorded: str, slides: list[dict] | None = None, scope: str = SCOPE) -> int:
+    """Transkript als Abschnitte (je ~2,5 min) in die Wissensbasis (scope 'video' bzw. 'video-login:...'); alte weg.
     Folientexte (Texterkennung) kommen in den Abschnitt, in dem die Folie erstmals gezeigt wird."""
     from .medien import slides_text_for
     base = page_url(oc_id)
@@ -846,7 +933,7 @@ def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, n
             st = slides_text_for(slides, lo, hi)
             if st:
                 body += "\n\nFolien in diesem Abschnitt (Texterkennung):\n" + st
-        wissen.upsert(url=url, scope=SCOPE, source=SCOPE, title=f"{head} › Video {mmss(s)}–{mmss(e)}",
+        wissen.upsert(url=url, scope=scope, source=SCOPE, title=f"{head} › Video {mmss(s)}–{mmss(e)}",
                       text=body, kind="video", lastmod=oc_id)
         if recorded:
             with wissen._lock:
@@ -861,6 +948,12 @@ def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, n
     return len(urls)
 
 
+def drop_transcript_index(wissen, oc_id: str) -> None:
+    with wissen._lock:
+        wissen.db.execute("DELETE FROM docs WHERE source=? AND url LIKE ?",
+                          (SCOPE, page_url(oc_id).replace("%", "") + "?t=%"))
+
+
 def index_video(wissen, db: "VideoDB", oc_id: str) -> int:
     """Transkript (+ Folien) eines Videos mit dem aktuellen Kurs-/Namensstand (neu) indexieren."""
     t = db.transcript(oc_id)
@@ -873,7 +966,7 @@ def index_video(wissen, db: "VideoDB", oc_id: str) -> int:
                             course=(link["course_name"] if link else "") or (v["series"] or ""),
                             name=(link["name"] if link else "") or "", title=v["title"] or "",
                             recorded=recorded_date(v["title"] or "", v["created"] or ""),
-                            slides=db.slide_items(oc_id))
+                            slides=db.slide_items(oc_id), scope=scope_of(v))
 
 
 def vocab_texts(wissen, urls: list[str], max_chars: int = 60000) -> list[str]:
@@ -974,7 +1067,11 @@ class VideoService:
         self.db.save_course(course_id, course_name, items)
         return self.db.course_rows(course_id)
 
-    def row_view(self, r: sqlite3.Row) -> dict:
+    def row_view(self, r: sqlite3.Row, allowed: bool = True) -> dict:
+        """allowed=False: Video mit Anmeldung, das diese Person nicht sehen darf -> nur der Moodle-Eintrag."""
+        if not allowed:
+            return {k: v for k, v in {"cmid": r["cmid"] or None, "name": r["name"], "url": r["url"],
+                                      "transcript": "no_access"}.items() if v is not None}
         status = r["status"] or ("unavailable" if not r["oc_id"] else "new")
         if not r["oc_id"]:
             m = self.db.mapped(r["url"])
@@ -1004,7 +1101,9 @@ class VideoService:
         d: dict[str, Any] = {"status": v["status"] if v["status"] != "new" else "none"}
         if v["status"] in ACTIVE:
             d.update(self.db.eta(oc_id, self.default_rtf))
-            if v["phase"]:
+            if v["access"] == "login" and not v["local"]:
+                d["phase"] = "wird mit deiner LMU-Anmeldung von Opencast geladen"
+            elif v["phase"]:
                 d["phase"] = {"download": "Video wird geladen", "ready": "wartet auf Transkription",
                               "transcribe": "wird transkribiert"}.get(v["phase"], v["phase"])
             if v["phase"] == "transcribe" and v["progress"] is not None:

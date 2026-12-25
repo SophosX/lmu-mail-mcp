@@ -42,6 +42,8 @@ from .hybrid import hybrid_search, vector_search
 from . import ranking
 from . import oc as ocm
 from . import lsf as lsfm
+from . import h5p as h5pm
+from . import opencast as ocast
 from .zugang import GrantCtx, MwnAccess
 from .config import (ALL_SCOPES, PROFILES, SCOPE_OC_BOOK, SCOPE_ORGANIZE, SCOPE_READ, SCOPE_SEND, Config,
                      load_config)
@@ -107,7 +109,8 @@ ALTFRAGEN (old exam questions): altfragen_suche (filter by subject) and altfrage
 
 LECTURE VIDEOS (Moodle courses link LMU Opencast/LMUcast recordings): video_liste(course_id) lists them with
 transcript status; video_transkript(cmid or url) returns the German transcript with [mm:ss] timestamps (search=...
-finds passages with links that jump to the moment in the video). Missing transcripts are queued automatically -
+finds passages with links that jump to the moment in the video). Non-public videos are opened with the user's own LMU
+login automatically. Missing transcripts are queued automatically -
 tell the user the estimated time and call again later. video_kurs_transkribieren(course_id) queues a whole course.
 Transcripts are machine-made: names and technical terms can be misspelled. Finished transcripts are also found by
 lmu_suche (source 'Video (Transkript)').
@@ -175,6 +178,10 @@ class App:
         self.tgweb = TgWeb(cfg, self.store, self.tg, self.web)
         self.wissen = wis.WissenDB(cfg.wissen_db_path)
         self.video = vd.VideoService(cfg.video_db_path, cfg.video_realtime_factor) if cfg.enable_video else None
+        self.opencast = ocast.OpencastService(self.video.db, cfg.video_inbox_dir, slides=cfg.enable_slides,
+                                              max_bytes=int(cfg.video_inbox_max_gb * 10**9),
+                                              wissen=self.wissen) if self.video else None
+        self.moodle.web = h5pm.MoodleWeb(cfg.moodle_url)
         # Datei-Zwischenspeicher (Seitenansicht, Bilder, Download fuer alle) - der Moodle-Index legt Dateien hier ab
         self.medien = md.MedienDB(cfg.media_db_path, cfg.media_cache_dir, cfg.media_images_dir) \
             if cfg.enable_media else None
@@ -448,6 +455,11 @@ class App:
         # Video-Transkripte (Kursvideos aus Moodle) sehen alle angemeldeten Personen (Betreiber-Entscheidung 2026-12-21)
         if cfg.enable_video:
             scopes.append(vd.SCOPE)
+            # Videos mit Anmeldung: nur, was der eigene Opencast-Zugang der Person freigibt
+            if self.opencast is not None:
+                scopes += self.opencast.groups(ctx)
+                if kick:
+                    self._opencast_kick(ctx)
         # OC-intern: nur mit bestaetigtem OC-Zugang; Index woechentlich mit dem Zugang einer berechtigten Person
         if self.store.get_flag(ctx.email, "oc_ok"):
             scopes.append("oc")
@@ -508,13 +520,15 @@ class App:
 
     @staticmethod
     def _scope_label(scope: str) -> str:
-        return {"public": "Web (oeffentlich)", "oc": "OC (intern)", vd.SCOPE: "Video (Transkript)"}.get(
+        if vd.is_video_scope(scope):
+            return "Video (Transkript)"
+        return {"public": "Web (oeffentlich)", "oc": "OC (intern)"}.get(
             scope, "Altfragen" if scope.startswith("altfragen:") else "Moodle")
 
     def _hit(self, h: dict) -> dict:
         x = self._hit_base(h)
         try:
-            if h["scope"] == vd.SCOPE and self.cfg.enable_slides:
+            if vd.is_video_scope(h["scope"]) and self.cfg.enable_slides:
                 base, _, t = h["url"].partition("?t=")
                 x["slides"] = {"tool": "video_folien", "args": {"url": base, "at": t or "0s"}}
             elif self.medien is not None and (h["kind"] == "dateiinhalt" or self.medien.has_media(h["url"]) or (
@@ -536,7 +550,7 @@ class App:
                 "open_with": {"tool": "lmu_wissen_seite", "args": {"url": h["url"]}},
                 **({"video_at": h["url"], "full_transcript": {"tool": "video_transkript",
                                                               "args": {"url": h["url"].split("?", 1)[0]}}}
-                   if h["scope"] == vd.SCOPE else {})}
+                   if vd.is_video_scope(h["scope"]) else {})}
 
     def _altfragen_hybrid(self, query: str, scopes: list[str], subject: str | None, limit: int) -> list[dict]:
         if not scopes:
@@ -641,7 +655,7 @@ class App:
             return self.wissen.get(url), "updated" if ch else "unchanged"
         if scope.startswith("altfragen:"):
             return row, "static"
-        if scope == vd.SCOPE:
+        if vd.is_video_scope(scope):
             return row, "transcript"
         if row["kind"] == "dateiinhalt":
             return row, "media"
@@ -1081,6 +1095,63 @@ class App:
             raise ToolError("Video-Transkripte sind auf diesem Server abgeschaltet.")
         return self.video
 
+    # -- Videos mit Anmeldung (opencast.py)
+    def _opencast_kick(self, ctx: GrantCtx) -> None:
+        """Wartende Videos mit dem Zugang der Person laden; faellige Zugriffspruefungen erneuern (Hintergrund)."""
+        oc = self.opencast
+        if oc is None:
+            return
+        if oc.pending(ctx):
+            self._kick("opencast-laden", lambda: oc.fetch_pending(ctx))
+        due = oc.due(ctx)
+        if due:
+            self._kick(f"opencast-pruefen:{ctx.email}", lambda: oc.check(ctx, [("oc", x) for x in due]))
+
+    def _opencast_unlock(self, ctx: GrantCtx, course_id: int, rows: list) -> tuple[list, str | None]:
+        """Nicht oeffentliche Videos mit dem LMU-Login der Person pruefen -> (Zeilen neu gelesen, Hinweis bei Fehler)"""
+        svc, oc = self.video, self.opencast
+        if oc is None:
+            return rows, None
+        refs: dict[tuple[str, str], list[str]] = {}
+        for r in rows:
+            if r["oc_id"]:
+                if r["access"] in ("no_access", "login") and oc.known(ctx, r["oc_id"]) is None:
+                    refs.setdefault(("oc", r["oc_id"]), []).append(r["url"])
+            elif "Zugriff" in ((svc.db.mapped(r["url"]) or {"error": None})["error"] or ""):
+                ref = vd.parse_ref(r["url"])
+                if ref and ref[0] == "key" and oc.known(ctx, "key:" + ref[1]) is None:
+                    refs.setdefault(ref, []).append(r["url"])
+        if not refs:
+            return rows, None
+        try:
+            res = oc.check(ctx, list(refs))
+        except vd.VideoError as ex:
+            log.warning("Opencast mit Anmeldung (Kurs %s): %s", course_id, ex)
+            return rows, str(ex)
+        for ref, oc_id in res.items():
+            if ref[0] == "key" and oc_id:
+                for u in refs[ref]:
+                    svc.db.set_link_video(u, oc_id)
+        log.info("Opencast mit Anmeldung, Kurs %s: %d geprueft, %d zugaenglich", course_id, len(res),
+                 sum(1 for v in res.values() if v))
+        return svc.db.course_rows(course_id), None
+
+    def _video_allowed(self, ctx: GrantCtx, oc_id: str) -> bool:
+        """Darf die Person dieses Video sehen? Oeffentliche immer; sonst entscheidet ihr eigener Opencast-Zugang."""
+        v = self.video.db.video(oc_id)
+        if v is not None and v["access"] == "ok":
+            return True
+        if self.opencast is None:
+            return False
+        known = self.opencast.known(ctx, oc_id)
+        if known is None:
+            known = bool(self.opencast.check(ctx, [("oc", oc_id)]).get(("oc", oc_id)))
+        return known and (self.video.db.video(oc_id) or {"access": None})["access"] in ("ok", "login")
+
+    def _row_allowed(self, ctx: GrantCtx, r) -> bool:
+        """Wie _video_allowed fuer Listen, ohne Netz (die Pruefung lief schon in _opencast_unlock)."""
+        return r["access"] != "login" or bool(self.opencast is not None and self.opencast.known(ctx, r["oc_id"]))
+
     def _course_name(self, ctx: GrantCtx, course_id: int) -> str:
         try:
             c = next((c for c in self._user_courses(ctx) if c["course_id"] == course_id), None)
@@ -1094,8 +1165,8 @@ class App:
             pass
         return (self.video.db.course(course_id) or {"name": ""})["name"] or f"Moodle-Kurs {course_id}"
 
-    def _video_rows(self, ctx: GrantCtx, course_id: int) -> tuple[str, list, str]:
-        """Videos eines Kurses - frisch aus Moodle mit dem Zugang der Person, sonst (nicht eingeschrieben) aus dem
+    def _video_rows(self, ctx: GrantCtx, course_id: int) -> tuple[str, list, str, str | None]:
+        """-> (Kursname, Zeilen, Herkunft, Hinweis zur Opencast-Anmeldung). Videos eines Kurses - frisch aus Moodle mit dem Zugang der Person, sonst (nicht eingeschrieben) aus dem
         Zwischenspeicher, den eine andere Person angelegt hat: Transkripte sehen alle (Betreiber-Entscheidung)."""
         svc = self._video_enabled()
         try:
@@ -1105,7 +1176,8 @@ class App:
             if not c:
                 raise ToolError(f"Kurs {course_id} ist mit deinem Moodle-Zugang nicht abrufbar ({str(ex)[:120]}) und "
                                 f"wurde noch von niemandem mit Zugang aufgelistet.")
-            return c["name"], svc.db.course_rows(course_id), "zwischengespeichert (kein eigener Moodle-Zugriff)"
+            rows, note = self._opencast_unlock(ctx, course_id, svc.db.course_rows(course_id))
+            return c["name"], rows, "zwischengespeichert (kein eigener Moodle-Zugriff)", note
         pages: dict[int, str] = {}
         if any(m.get("modname") == "page" for sec in secs for m in sec.get("modules", []) or []):
             try:
@@ -1114,7 +1186,8 @@ class App:
             except Exception:  # noqa: BLE001
                 pass
         name = self._course_name(ctx, course_id)
-        return name, svc.refresh_course(course_id, name, secs, pages), "Moodle (live)"
+        rows, note = self._opencast_unlock(ctx, course_id, svc.refresh_course(course_id, name, secs, pages))
+        return name, rows, "Moodle (live)", note
 
     def _video_lookup(self, ctx: GrantCtx, cmid: int | None, url: str | None) -> str | dict:
         """-> opencast_id oder (mehrere Videos unter einer Aktivitaet) eine Auswahl."""
@@ -1124,6 +1197,12 @@ class App:
             if not vd.parse_ref(url):
                 raise ToolError("Kein LMU-Videolink (erwartet opencast.lmu.de/!v/... oder cast.itunes.uni-muenchen.de/...).")
             oc = svc.oc_id_for(url, force=not (svc.db.mapped(url) or {"oc_id": None})["oc_id"])
+            ref = vd.parse_ref(url)
+            if not oc and self.opencast is not None and ref and ref[0] == "key" and \
+                    "Zugriff" in ((svc.db.mapped(url) or {"error": None})["error"] or ""):
+                oc = self.opencast.check(ctx, [ref]).get(ref)
+                if oc:
+                    svc.db.set_link_video(url, oc)
             if not oc:
                 err = (svc.db.mapped(url) or {"error": None})["error"] or "nicht aufloesbar"
                 raise ToolError(f"Video nicht verfuegbar: {err}.")
@@ -1148,7 +1227,8 @@ class App:
         if len(ocs) > 1:
             return {"status": "choose", "note": "Unter dieser Aktivitaet sind mehrere Videos verlinkt - bitte mit url "
                                                 "eines davon waehlen.",
-                    "videos": [{"url": r["url"], **svc.meta_view(r["oc_id"])} for r in usable]}
+                    "videos": [{"url": r["url"], **(svc.meta_view(r["oc_id"]) if self._video_allowed(ctx, r["oc_id"])
+                                                    else {"access": "no_access"})} for r in usable]}
         return ocs[0]
 
     def _moodle_enabled(self) -> None:
@@ -1944,14 +2024,16 @@ class App:
             svc = self._video_enabled()
 
             def work():
-                name, rows, source = self._video_rows(ctx, course_id)
-                vids = [svc.row_view(r) for r in rows]
+                name, rows, source, oc_note = self._video_rows(ctx, course_id)
+                vids = [svc.row_view(r, self._row_allowed(ctx, r)) for r in rows]
+                self._opencast_kick(ctx)
                 secs = sum(r["duration_ms"] or 0 for r in rows if r["oc_id"]) / 1000
                 st = [v.get("transcript") for v in vids]
                 return {"course_id": course_id, "course": name, "source": source, "count": len(vids),
                         "total_hours": round(secs / 3600, 1), "transcripts_done": st.count("done"),
                         "in_queue": st.count("queued") + st.count("running"), "videos": vids,
                         "queue": svc.db.queue_summary(self.cfg.video_realtime_factor),
+                        **({"opencast_login": oc_note} if oc_note else {}),
                         "hint": "Transkript: video_transkript(cmid=...) bzw. bei mehreren Videos einer Aktivitaet "
                                 "video_transkript(url=...). Ganzer Kurs: video_kurs_transkribieren."}
             try:
@@ -1989,11 +2071,11 @@ class App:
                 oc = self._video_lookup(ctx, cmid, url)
                 if isinstance(oc, dict):
                     return oc, None
+                if not self._video_allowed(ctx, oc):
+                    return {"status": "no_access", "opencast_id": oc,
+                            "note": "Dieses Video ist nicht oeffentlich, und dein LMU-Konto hat bei Opencast keinen "
+                                    "Zugriff darauf."}, oc
                 v = svc.db.video(oc)
-                if v is None or v["access"] == "no_access":
-                    return {"status": "no_access", **svc.meta_view(oc),
-                            "note": "Dieses Video ist nicht oeffentlich (Anmeldung bei Opencast noetig) - dafuer gibt "
-                                    "es noch keine Transkripte."}, oc
                 if v["status"] == "done":
                     res = svc.transcript_view(oc, format, search, max_chars, offset)
                     if download != "none":
@@ -2013,6 +2095,7 @@ class App:
                         raise ToolError(f"Tageslimit erreicht ({self.cfg.video_requests_per_day} neue Transkripte pro "
                                         f"Person und Tag).")
                 st = svc.db.enqueue(oc, priority=10)
+                self._opencast_kick(ctx)
                 res = {**svc.meta_view(oc), **svc.status_view(oc),
                        "note": "Das Transkript wird gerade erstellt (lokal auf dem Server). Bitte zur angegebenen Zeit "
                                "erneut video_transkript aufrufen." if st in vd.ACTIVE else
@@ -2034,7 +2117,8 @@ class App:
         @mcp.tool(annotations=RO, structured_output=False)
         async def video_kurs_transkribieren(course_id: MoodleCourseArg) -> Any:
             """Queue transcripts for all lecture videos of a Med.Moodle course (finished ones are skipped). Returns
-            how many were queued and when the course should be complete. Transcripts are shared with all users."""
+            how many were queued and when the course should be complete. Non-public videos are loaded with the user's
+            own LMU login; their transcripts are only visible to people who may watch the video themselves."""
             g, ctx, client_label = self._grant_ctx(SCOPE_READ)
             svc = self._video_enabled()
             if self.store.count_actions(g.email, "video_kurs_transkribieren", time.time() - 86400) >= \
@@ -2042,8 +2126,9 @@ class App:
                 raise ToolError(f"Tageslimit erreicht ({self.cfg.video_courses_per_day} Kurse pro Person und Tag).")
 
             def work():
-                name, rows, source = self._video_rows(ctx, course_id)
-                notes: list[str] = []
+                name, rows, source, oc_note = self._video_rows(ctx, course_id)
+                notes: list[str] = [oc_note] if oc_note else []
+                login = 0
                 try:
                     self._wissen_scopes(ctx, notes)      # Folien des Kurses indexieren -> Fachvokabular
                 except Exception:  # noqa: BLE001
@@ -2052,6 +2137,11 @@ class App:
                 secs = 0.0
                 for oc in dict.fromkeys(r["oc_id"] for r in rows if r["oc_id"]):
                     v = svc.db.video(oc)
+                    if v and v["access"] == "login":
+                        if self.opencast is None or not self.opencast.known(ctx, oc):
+                            v = None
+                        else:
+                            login += 1
                     before = v["status"] if v else None
                     st = svc.db.enqueue(oc, priority=0) if v else "no_access"
                     if st == "done":
@@ -2066,6 +2156,7 @@ class App:
                         counts["newly_queued"] += 1
                         secs += (v["duration_ms"] or 0) / 1000
                 counts["not_available"] += sum(1 for r in rows if not r["oc_id"])
+                self._opencast_kick(ctx)
                 etas = [svc.db.eta(r["oc_id"], self.cfg.video_realtime_factor) for r in rows if r["oc_id"]]
                 last = max((e for e in etas if e), key=lambda e: e["eta_minutes"], default=None)
                 return {"course_id": course_id, "course": name, "source": source, "videos": len(rows), **counts,
@@ -2074,7 +2165,10 @@ class App:
                             round(last["eta_minutes"] / 60, 1)} if last else {}),
                         "queue": svc.db.queue_summary(self.cfg.video_realtime_factor),
                         "note": "Die Transkripte entstehen nacheinander im Hintergrund und sind danach fuer alle "
-                                "Nutzer abrufbar (video_transkript, lmu_suche)." + (" " + " ".join(notes) if notes else "")}
+                                "Nutzer abrufbar (video_transkript, lmu_suche)." + (
+                                    f" {login} Videos sind nicht oeffentlich: Sie werden mit deiner LMU-Anmeldung "
+                                    "geladen, ihre Transkripte sieht nur, wer sie auch bei Opencast sehen darf."
+                                    if login else "") + (" " + " ".join(notes) if notes else "")}
             try:
                 res = await anyio.to_thread.run_sync(work)
             except (vd.VideoError, mdl.MoodleError, ToolError) as ex:
@@ -2109,13 +2203,15 @@ class App:
                 oc = self._video_lookup(ctx, cmid, url)
                 if isinstance(oc, dict):
                     return oc, None, None
+                if not self._video_allowed(ctx, oc):
+                    return {"status": "no_access", "opencast_id": oc,
+                            "note": "Dieses Video ist nicht oeffentlich, und dein LMU-Konto hat bei Opencast keinen "
+                                    "Zugriff darauf."}, None, oc
                 v = svc.db.video(oc)
-                if v is None or v["access"] == "no_access":
-                    return {"status": "no_access", **svc.meta_view(oc),
-                            "note": "Dieses Video ist nicht oeffentlich - dafuer gibt es keine Folien."}, None, oc
                 res, img = svc.slides_view(oc, self.cfg.video_slides_dir, folie, at, search)
                 if res.get("slides_status") in ("none", "failed", "queued") and v["status"] == "done":
                     st = svc.db.request_slides(oc, priority=10)
+                    self._opencast_kick(ctx)
                     res["slides_status"] = st
                     res["note"] = ("Die Folien werden gerade erzeugt (wenige Minuten) - bitte gleich noch einmal "
                                    "aufrufen." if st in ("queued", "running") else "Folien konnten nicht erzeugt werden.")

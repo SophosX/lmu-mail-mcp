@@ -118,7 +118,7 @@ in `lmu_suche` max. 3 Altfragen-Treffer. Kein Abruf bei docsdocs selbst (AGB: ke
 Moodle-Kurse verlinken Vorlesungsaufzeichnungen als URL-Aktivitaet oder im Text von Labels/Seiten:
 `cast.itunes.uni-muenchen.de/clips/<code>/vod/online.html` (302 -> `opencast.lmu.de/!v/:<uuid>`),
 `cast.itunes.uni-muenchen.de/vod/clips/<code>/<datei>.mp4` und Tobira-Links `opencast.lmu.de/!v/<key>`. Aufgeloest wird
-ueber Tobira-GraphQL (`opencast.lmu.de/graphql`, ohne Login; nicht oeffentliche Videos -> `no_access`). Tools:
+ueber Tobira-GraphQL (`opencast.lmu.de/graphql`, ohne Login; nicht oeffentliche Videos -> `no_access`, dann mit Anmeldung, s. u.). Tools:
 `video_liste(course_id)`, `video_transkript(cmid|url, format=text|segments, search, max_chars, offset, download)`,
 `video_kurs_transkribieren(course_id)`. Fehlt ein Transkript, wird es eingereiht (Einzelanfrage Prioritaet 10, Kurs 0),
 die Antwort nennt Status und geschaetzte Fertigstellung. **Sichtbarkeit:** alle angemeldeten Personen der Bruecke
@@ -140,6 +140,20 @@ selben Themenblock (Text aus der Wissensbasis, also nur, wenn der Kurs indexiert
 nach 10 min Leerlauf freigegeben. Alternative `video_backend = "openai"` (Schluessel `/etc/lmu-mail-mcp/openai.json`,
 `{"api_key": "..."}`; whisper-1 mit Segmenten, Stuecke a 10 min als mp3, 0,006 USD/min) - derzeit nicht eingerichtet.
 Einschalten/Abschalten: `enable_video` in config.toml.
+
+**Nicht oeffentliche Videos** (`opencast.py`, seit 2026-12-25): `video_liste`/`video_transkript`/`video_folien` pruefen
+`no_access`-Videos mit dem LMU-Login der Person (Shibboleth bei opencast.lmu.de, Sitzung 30 min nur im RAM). Darf sie das
+Video sehen, wird es `access='login'` mit `read_group` (Pruefsumme der Opencast-Rechteliste). Der Worker hat keine
+Zugangsdaten, deshalb laedt der **Server** eingereihte Videos waehrend/nach einer Anfrage in
+`/var/lib/lmu-mail-mcp/video-eingang` (`videos.local`; Token je Datei 30 s gueltig, `video_inbox_max_gb` 25, mindestens
+20 GB Platte bleiben frei); bleibt etwas offen (Neustart, Eingang voll), geht es beim naechsten Aufruf der Person weiter.
+Der Worker loescht die Datei nach Transkript + Folien. Sichtbar nur fuer Personen, deren eigener Opencast-Zugang das Video
+freigibt: Tabelle `video_access` (gehashte E-Mail, 30 Tage gueltig, wird vorher erneuert), Wissensbasis-Bereich
+`video-login:<read_group>` statt `video`.
+
+**Interaktive Lektionen (H5P, `h5p.py`, seit 2026-12-25)**: Fuer `mod_hvp` liefert die App-Schnittstelle nur den Titel.
+`lmu_wissen_seite(url)` laedt den Inhalt ueber eine Web-Sitzung der Person (Text, Fragen mit richtigen Antworten, Videolinks;
+Bilder als PDF fuer `datei_bilder`). Moodle zaehlt das als "angesehen", deshalb nie im Hintergrund-Index; 7 Tage gemerkt.
 
 **Folien aus Videos** (`medien.py`, seit 2026-12-21, Tool `video_folien(cmid|url, folie, at, search)`): Der Worker laedt
 fuer Ton *und* Bild die Videospur um 1280 px (`pick_slide_track`), transkribiert und erkennt danach die Folienwechsel:
@@ -206,6 +220,7 @@ Backup: nicht noetig – DB enthaelt nur verschluesselte, ohnehin widerrufbare V
 `tests/e2e_greenmail.py` – kompletter OAuth-Ablauf + alle Mail-Tools gegen GreenMail (Docker), Anleitung im Kopf der Datei.
 `tests/test_kalender.py` – offline: iCal-Parser, Zeitfilter, WireGuard-/Portal-Parsing, Feed-URL-Pruefung.
 `tests/test_kalender_teilen.py` – offline: geteilte Stundenplaene (Verschluesselung, Freigaben, Passwortwechsel).
+`tests/test_opencast.py`, `tests/test_h5p.py` – offline: Videos mit Anmeldung (Zugriff je Person), H5P-Lektionen.
 `tests/test_video.py` – offline: Video-Links, Kurs-Erkennung, Warteschlange, Vokabular, Formate, Index, Worker mit Test-mp4.
 
 ## Update

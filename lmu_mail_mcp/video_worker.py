@@ -24,6 +24,7 @@ import gc
 import json
 import logging
 import math
+import shutil
 import signal
 import subprocess
 import threading
@@ -46,17 +47,25 @@ class Stopping(Exception):
     pass
 
 
+class NeedsLogin(Exception):
+    """Video mit Anmeldung ist nicht (mehr) im Eingang - der Server laedt es beim naechsten Aufruf neu."""
+
+
 # --------------------------------------------------------------------------- Laden + Umwandeln
 
-def download(url: str, dest: Path, max_bytes: int = 4 << 30, attempts: int = 4, sleep=time.sleep) -> int:
+def download(url: str, dest: Path, max_bytes: int = 4 << 30, attempts: int = 4, sleep=time.sleep,
+             headers=None) -> int:
+    """headers: Funktion fuer zusaetzliche Kopfzeilen (frisches Token je Versuch); gehen nicht an Weiterleitungsziele."""
     err: Exception | None = None
     for attempt in range(attempts):
         have = dest.stat().st_size if dest.exists() else 0
-        headers = {"User-Agent": vd.USER_AGENT}
+        req = urllib.request.Request(url, headers={"User-Agent": vd.USER_AGENT})
         if have:
-            headers["Range"] = f"bytes={have}-"
+            req.add_header("Range", f"bytes={have}-")
+        for k, v in (headers() if headers else {}).items():
+            req.add_unredirected_header(k, v)
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=60) as r:
                 if have and r.status != 206:
                     have = 0
                 total = have
@@ -301,8 +310,36 @@ class Worker:
         self._slides_active: set[str] = set()
 
     # -- Vorbereitung (Download-Threads)
+    def _local_files(self, v) -> list[Path]:
+        """Mit Anmeldung vorab geladene Dateien (opencast.py)."""
+        if v is None or v["access"] != "login":
+            return []
+        return [p for p in map(Path, json.loads(v["local"] or "[]")) if p.exists()]
+
+    def _drop_local(self, oc: str) -> None:
+        v = self.db.video(oc)
+        if v is not None and v["local"]:
+            for p in self._local_files(v):
+                p.unlink(missing_ok=True)
+            self.db.set_local(oc, None)
+
+    def _prepare_local(self, r) -> Path:
+        oc = r["oc_id"]
+        files = self._local_files(r)
+        if not files:
+            self.db.set_local(oc, None)         # -> wird mit der naechsten Anmeldung neu geladen
+            raise NeedsLogin()
+        wav = self.work / f"{oc}.wav"
+        src = next((p for p in files if has_audio(p)), None)
+        if src is None:
+            raise vd.VideoError("Keine Spur mit Ton gefunden.")
+        to_wav(src, wav)
+        return wav
+
     def prepare(self, r) -> Path:
         oc = r["oc_id"]
+        if r["access"] == "login":
+            return self._prepare_local(r)
         raw = json.loads(r["tracks"] or "[]")
         tracks = vd.pick_tracks(raw)
         slide_uri = vd.pick_slide_track(raw) if self.cfg.enable_slides else None
@@ -372,11 +409,13 @@ class Worker:
                 wav = self.prepare(r)
                 self.db.set_phase(oc, "ready", audio_path=str(wav))
                 log.info("%s bereit (%s)", oc, (r["title"] or "")[:70])
-            except Stopping:
+            except (Stopping, NeedsLogin):
                 self.db.x("UPDATE videos SET status='queued', phase=NULL WHERE oc_id=?", (oc,))
             except vd.VideoError as ex:
                 final = "nicht abrufbar" in str(ex) or "Keine" in str(ex)
                 st = self.db.fail(oc, str(ex), retry=not final)
+                if st == "failed":
+                    self._drop_local(oc)
                 log.warning("%s: %s -> %s", oc, ex, st)
             except Exception as ex:  # noqa: BLE001
                 log.exception("%s: Vorbereitung fehlgeschlagen", oc)
@@ -422,7 +461,8 @@ class Worker:
                                 hotwords=ctx["hotwords"], meta=meta)
         try:
             n = vd.index_transcript(self.wissen, oc, segs, course=ctx["course"], name=ctx["name"],
-                                    title=r["title"] or "", recorded=meta["recorded"], slides=self.db.slide_items(oc))
+                                    title=r["title"] or "", recorded=meta["recorded"], slides=self.db.slide_items(oc),
+                                    scope=vd.scope_of(r))
         except Exception:  # noqa: BLE001 - Transkript ist gespeichert, Index holt der naechste Lauf nach
             log.exception("%s: Indexierung fehlgeschlagen", oc)
             n = 0
@@ -449,8 +489,23 @@ class Worker:
         self.db.request_slides(oc)
         self.db.x("UPDATE slides SET status='running' WHERE oc_id=?", (oc,))
         try:
+            v = self.db.video(oc)
+            local = self._local_files(v)
+            if v is not None and v["access"] == "login" and not video.exists():
+                src = next((p for p in local if has_video(p)), None)
+                if src is None:
+                    self.db.set_local(oc, None)
+                    if local:
+                        self.db.save_slides(oc, [], wall_s=0, track="", note="keine Videospur")
+                    else:                       # wartet auf die naechste Anmeldung (opencast.fetch_pending)
+                        self.db.x("UPDATE slides SET status='queued', attempts=MAX(attempts-1, 0) WHERE oc_id=?", (oc,))
+                    return
+                uri = src.name
+                try:
+                    video.hardlink_to(src)
+                except OSError:
+                    shutil.copyfile(src, video)
             if not video.exists():
-                v = self.db.video(oc)
                 uri = vd.pick_slide_track(json.loads((v["tracks"] if v else None) or "[]")) or ""
                 if not uri:
                     self._refresh_tracks(oc)
@@ -479,6 +534,9 @@ class Worker:
             self.db.fail_slides(oc, f"Interner Fehler ({type(ex).__name__})")
         finally:
             video.unlink(missing_ok=True)
+            s = self.db.slides(oc)
+            if s and s["status"] in ("done", "failed"):
+                self._drop_local(oc)
 
     # -- Moodle-Dateien (eigener Thread)
     def media_loop(self) -> None:
@@ -540,18 +598,34 @@ class Worker:
             log.warning("%s: %s", r["oc_id"], ex)
             self.db.fail(r["oc_id"], str(ex))
             (self.work / f"{r['oc_id']}.video.mp4").unlink(missing_ok=True)
+            self._drop_failed(r["oc_id"])
             return True
         except Exception as ex:  # noqa: BLE001
             log.exception("%s: Transkription fehlgeschlagen", r["oc_id"])
             self.db.fail(r["oc_id"], f"Interner Fehler bei der Transkription ({type(ex).__name__}).")
             (self.work / f"{r['oc_id']}.video.mp4").unlink(missing_ok=True)
+            self._drop_failed(r["oc_id"])
             return True
         if self.cfg.enable_slides:
             try:
                 self.do_slides(r["oc_id"])
             except Stopping:
                 return False
+        else:
+            self._drop_local(r["oc_id"])
         return True
+
+    def _clean_inbox(self, max_age_s: float = 86400) -> None:
+        """Reste im Eingang (abgebrochene Downloads, nicht mehr gebrauchte Dateien) nach einem Tag entfernen."""
+        used = {f for r in self.db.q("SELECT local FROM videos WHERE local IS NOT NULL") for f in json.loads(r["local"])}
+        for f in Path(self.cfg.video_inbox_dir).glob("*.*"):
+            if f.suffix in (".mp4", ".teil") and str(f) not in used and time.time() - f.stat().st_mtime > max_age_s:
+                f.unlink(missing_ok=True)
+
+    def _drop_failed(self, oc: str) -> None:
+        v = self.db.video(oc)
+        if v is not None and v["status"] == "failed":
+            self._drop_local(oc)
 
     def _slides_job(self, row) -> bool:
         try:
@@ -566,6 +640,7 @@ class Worker:
         for f in self.work.glob("*"):
             if f.suffix in (".mp4", ".wav"):
                 f.unlink(missing_ok=True)
+        self._clean_inbox()
         log.info("Video-Worker gestartet (%s/%s, %d Threads, %d Downloads, Folien %s, Dateien %s); "
                  "%d Auftraege zurueckgesetzt", self.backend.name, self.backend.model_name, self.cfg.video_threads,
                  self.cfg.video_max_downloads, "an" if self.cfg.enable_slides else "aus",
