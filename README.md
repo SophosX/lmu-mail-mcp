@@ -154,6 +154,8 @@ freigibt: Tabelle `video_access` (gehashte E-Mail, 30 Tage gueltig, wird vorher 
 **Interaktive Lektionen (H5P, `h5p.py`, seit 2026-12-25)**: Fuer `mod_hvp` liefert die App-Schnittstelle nur den Titel.
 `lmu_wissen_seite(url)` laedt den Inhalt ueber eine Web-Sitzung der Person (Text, Fragen mit richtigen Antworten, Videolinks;
 Bilder als PDF fuer `datei_bilder`). Moodle zaehlt das als "angesehen", deshalb nie im Hintergrund-Index; 7 Tage gemerkt.
+Videos, die in der Lektion selbst liegen, laufen als `h5p-<cmid>` durch dieselbe Transkript-Strecke wie Videos mit Anmeldung
+(`video_transkript(cmid)`; geladen mit der Moodle-Sitzung einer eingeschriebenen Person, sichtbar fuer alle Nutzer).
 
 **Folien aus Videos** (`medien.py`, seit 2026-12-21, Tool `video_folien(cmid|url, folie, at, search)`): Der Worker laedt
 fuer Ton *und* Bild die Videospur um 1280 px (`pick_slide_track`), transkribiert und erkennt danach die Folienwechsel:

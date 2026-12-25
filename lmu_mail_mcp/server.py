@@ -109,7 +109,8 @@ ALTFRAGEN (old exam questions): altfragen_suche (filter by subject) and altfrage
 
 LECTURE VIDEOS (Moodle courses link LMU Opencast/LMUcast recordings): video_liste(course_id) lists them with
 transcript status; video_transkript(cmid or url) returns the German transcript with [mm:ss] timestamps (search=...
-finds passages with links that jump to the moment in the video). Non-public videos are opened with the user's own LMU
+finds passages with links that jump to the moment in the video). Interactive lessons (H5P, mod/hvp) work the same
+way if they contain a video; their questions and texts: lmu_wissen_seite(url). Non-public videos are opened with the user's own LMU
 login automatically. Missing transcripts are queued automatically -
 tell the user the estimated time and call again later. video_kurs_transkribieren(course_id) queues a whole course.
 Transcripts are machine-made: names and technical terms can be misspelled. Finished transcripts are also found by
@@ -178,10 +179,10 @@ class App:
         self.tgweb = TgWeb(cfg, self.store, self.tg, self.web)
         self.wissen = wis.WissenDB(cfg.wissen_db_path)
         self.video = vd.VideoService(cfg.video_db_path, cfg.video_realtime_factor) if cfg.enable_video else None
+        self.moodle.web = h5pm.MoodleWeb(cfg.moodle_url)
         self.opencast = ocast.OpencastService(self.video.db, cfg.video_inbox_dir, slides=cfg.enable_slides,
                                               max_bytes=int(cfg.video_inbox_max_gb * 10**9),
-                                              wissen=self.wissen) if self.video else None
-        self.moodle.web = h5pm.MoodleWeb(cfg.moodle_url)
+                                              wissen=self.wissen, web=self.moodle.web) if self.video else None
         # Datei-Zwischenspeicher (Seitenansicht, Bilder, Download fuer alle) - der Moodle-Index legt Dateien hier ab
         self.medien = md.MedienDB(cfg.media_db_path, cfg.media_cache_dir, cfg.media_images_dir) \
             if cfg.enable_media else None
@@ -529,7 +530,7 @@ class App:
         x = self._hit_base(h)
         try:
             if vd.is_video_scope(h["scope"]) and self.cfg.enable_slides:
-                base, _, t = h["url"].partition("?t=")
+                base, t = vd.split_link(h["url"])
                 x["slides"] = {"tool": "video_folien", "args": {"url": base, "at": t or "0s"}}
             elif self.medien is not None and (h["kind"] == "dateiinhalt" or self.medien.has_media(h["url"]) or (
                     h.get("source") == "studi-drive" and ((h.get("title") or "").lower().endswith(md.MEDIA_EXT) or
@@ -549,7 +550,7 @@ class App:
                 if h["fetched"] else None,
                 "open_with": {"tool": "lmu_wissen_seite", "args": {"url": h["url"]}},
                 **({"video_at": h["url"], "full_transcript": {"tool": "video_transkript",
-                                                              "args": {"url": h["url"].split("?", 1)[0]}}}
+                                                              "args": {"url": vd.split_link(h["url"])[0]}}}
                    if vd.is_video_scope(h["scope"]) else {})}
 
     def _altfragen_hybrid(self, query: str, scopes: list[str], subject: str | None, limit: int) -> list[dict]:
@@ -894,7 +895,11 @@ class App:
         if inhalt:
             text = f"{text}\n\n{inhalt}".strip()
         dl = wis.drive_download_url(row["url"])
+        lektion = vd.h5p_cmid(row["url"]) if "/mod_hvp/content/" in text and self.cfg.enable_video else None
         res = {"url": row["url"], "title": row["title"], "collection": row["source"], "type": row["kind"],
+               **({"video": {"tool": "video_transkript", "args": {"cmid": lektion},
+                             "note": "Der Vortrag steckt im Video der Lektion - Transkript mit diesem Aufruf."}}
+                  if lektion else {}),
                **({"download_url": dl} if dl else {}),
                **({"pages_and_images": seiten} if seiten else {}),
                "scope": row["scope"], "document_date": row["modified"] or None,
@@ -1139,7 +1144,7 @@ class App:
     def _video_allowed(self, ctx: GrantCtx, oc_id: str) -> bool:
         """Darf die Person dieses Video sehen? Oeffentliche immer; sonst entscheidet ihr eigener Opencast-Zugang."""
         v = self.video.db.video(oc_id)
-        if v is not None and v["access"] == "ok":
+        if v is not None and (v["access"] == "ok" or vd.is_h5p(oc_id)):
             return True
         if self.opencast is None:
             return False
@@ -1192,6 +1197,8 @@ class App:
     def _video_lookup(self, ctx: GrantCtx, cmid: int | None, url: str | None) -> str | dict:
         """-> opencast_id oder (mehrere Videos unter einer Aktivitaet) eine Auswahl."""
         svc = self._video_enabled()
+        if url and vd.h5p_cmid(url):
+            cmid, url = vd.h5p_cmid(url), None
         if url:
             url = url.strip()
             if not vd.parse_ref(url):
@@ -1218,6 +1225,15 @@ class App:
                 raise ToolError(f"Aktivitaet {cmid} ist in Moodle nicht abrufbar ({str(ex)[:120]}) und noch nicht "
                                 f"bekannt - bitte den Videolink (url) angeben.")
             self._video_rows(ctx, int(cm["course"]))
+            rows = svc.db.links_by_cmid(cmid)
+        if rows and rows[0]["kind"] == "hvp" and not rows[0]["oc_id"] and self.opencast is not None:
+            try:                            # interaktive Lektion: jetzt oeffnen und nach Videos sehen
+                ids = self.opencast.add_h5p(ctx, cmid, rows[0]["url"], rows[0]["name"])
+            except h5pm.H5PError as ex:
+                raise ToolError(f"Die interaktive Lektion ist nicht ladbar: {ex}")
+            if not ids:
+                raise ToolError("Diese interaktive Lektion enthaelt kein abrufbares Video - Fragen und Texte: "
+                                "lmu_wissen_seite(url).")
             rows = svc.db.links_by_cmid(cmid)
         usable = [r for r in rows if r["oc_id"]]
         if not usable:
@@ -2137,7 +2153,7 @@ class App:
                 secs = 0.0
                 for oc in dict.fromkeys(r["oc_id"] for r in rows if r["oc_id"]):
                     v = svc.db.video(oc)
-                    if v and v["access"] == "login":
+                    if v and v["access"] == "login" and not vd.is_h5p(oc):
                         if self.opencast is None or not self.opencast.known(ctx, oc):
                             v = None
                         else:
@@ -2155,7 +2171,12 @@ class App:
                     else:
                         counts["newly_queued"] += 1
                         secs += (v["duration_ms"] or 0) / 1000
-                counts["not_available"] += sum(1 for r in rows if not r["oc_id"])
+                counts["not_available"] += sum(1 for r in rows if not r["oc_id"] and r["kind"] != "hvp")
+                closed = [r["cmid"] for r in rows if r["kind"] == "hvp" and not svc.db.mapped(r["url"])]
+                if closed:
+                    notes.append(f"{len(closed)} interaktive Lektionen wurden noch nie geoeffnet; Moodle zaehlt das "
+                                 f"Oeffnen als angesehen, deshalb nur einzeln mit video_transkript(cmid=...): "
+                                 f"{', '.join(map(str, closed[:20]))}.")
                 self._opencast_kick(ctx)
                 etas = [svc.db.eta(r["oc_id"], self.cfg.video_realtime_factor) for r in rows if r["oc_id"]]
                 last = max((e for e in etas if e), key=lambda e: e["eta_minutes"], default=None)

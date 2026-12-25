@@ -26,6 +26,7 @@ SEC = "22222222-2222-4222-8222-222222222222"
 OTH = "33333333-3333-4333-8333-333333333333"
 ANNA = SimpleNamespace(email="anna@example.org", login="anna", password="x", grant_id="g1")
 BERT = SimpleNamespace(email="bert@example.org", login="bert", password="x", grant_id="g2")
+ALLE = vd.LOGIN_PREFIX + vd.H5P_GROUP           # Videos aus Moodle-Lektionen: alle angemeldeten Personen
 ROLES = {"anna": {"ROLE_STUD", "ROLE_ANONYMOUS"}, "bert": {"ROLE_ANONYMOUS"}}
 
 
@@ -79,7 +80,7 @@ def test_access_and_groups():
         assert db.video(OTH)["access"] == "no_access"
         assert s.known(ANNA, SEC) is True and s.known(ANNA, OTH) is False and s.known(BERT, SEC) is None
         assert s.known(ANNA, "key:" + OTH[:6]) is False
-        assert s.groups(ANNA) == [vd.scope_of(db.video(SEC))] and s.groups(BERT) == []
+        assert s.groups(ANNA) == [ALLE, vd.scope_of(db.video(SEC))] and s.groups(BERT) == [ALLE]
         # Bert darf nicht: bleibt fuer Anna trotzdem freigegeben
         assert s.check(BERT, [("oc", SEC)]) == {("oc", SEC): None}
         assert db.video(SEC)["access"] == "login" and s.known(BERT, SEC) is False
@@ -94,7 +95,7 @@ def test_access_and_groups():
         db.x("UPDATE video_access SET checked=?", (time.time() - vd.ACCESS_MAX_AGE_S * 0.8,))
         assert s.due(ANNA) and s.groups(ANNA)
         db.x("UPDATE video_access SET checked=?", (time.time() - vd.ACCESS_MAX_AGE_S - 10,))
-        assert s.known(ANNA, SEC) is None and s.groups(ANNA) == []
+        assert s.known(ANNA, SEC) is None and s.groups(ANNA) == [ALLE]
         # E-Mail steht nicht im Klartext in der Datenbank
         assert not db.q("SELECT 1 FROM video_access WHERE user LIKE '%anna%'")
 
@@ -252,6 +253,90 @@ def test_end_to_end():
         finally:
             EVENTS[SEC]["readRoles"].remove("ROLE_ANONYMOUS")
         assert svc.db.video(SEC)["access"] == "ok" and wdb.search("Guten Morgen", b)
+
+
+def test_h5p_video():
+    """Video einer interaktiven Lektion: Oeffnen -> Laden mit Moodle-Sitzung -> Transkript fuer alle"""
+    if not shutil.which("ffmpeg") or not shutil.which("tesseract"):
+        print("  (ffmpeg/tesseract fehlt - uebersprungen)")
+        return
+    from lmu_mail_mcp import h5p
+    url = f"{vd.MOODLE}/mod/hvp/view.php?id=168325"
+    mp4 = f"{vd.MOODLE}/pluginfile.php/9/mod_hvp/content/7/videos/a.mp4"
+    assert vd.h5p_cmid(url) == 168325 and vd.h5p_cmid(url + "&t=01m05s") == 168325 and vd.h5p_cmid(vd.TOBIRA) is None
+    assert vd.link_at("h5p-168325", 65) == url + "&t=01m05s"
+    assert vd.split_link(url + "&t=01m05s") == (url, "01m05s")
+    assert vd.split_link(vd.link_at(SEC, 5)) == (vd.page_url(SEC), "05s") and vd.split_link(url) == (url, "")
+    items = vd.discover([{"section": 1, "name": "S", "modules": [
+        {"modname": "hvp", "id": 168325, "name": "21.2 Antibiotika", "url": url},
+        {"modname": "hvp", "id": 5, "name": "Quiz"}]}])
+    assert [(i["cmid"], i["kind"], i["url"]) for i in items][0] == (168325, "hvp", url)
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        src = _slide_video(tmp, ["Antibiotika|Penicillin"], secs=4)
+        cfg = Config()
+        cfg.video_db_path, cfg.video_work_dir = str(tmp / "video.db"), str(tmp / "work")
+        cfg.video_slides_dir, cfg.video_inbox_dir = str(tmp / "folien"), str(tmp / "eingang")
+        cfg.enable_media, cfg.enable_moodle, cfg.enable_oc = False, False, False
+        wdb = WissenDB(str(tmp / "wissen.db"))
+        svc = vd.VideoService(cfg.video_db_path, 0.5)
+        opened = []
+
+        def fetch(web, ctx, u, with_images=True):
+            opened.append(u)
+            return {"title": "x", "videos": [mp4, "https://youtu.be/abc"] if "168325" in u else [], "text": "", "images": []}
+        web = SimpleNamespace(base=vd.MOODLE, forget=lambda ctx: opened.append("abgemeldet"),
+                              file_headers=lambda ctx, u: {"Cookie": f"s={ctx.login}"})
+        oc = FakeOpencast(svc.db, cfg.video_inbox_dir, wissen=wdb, web=web)
+        app = _app(tmp, svc, oc, wdb, cfg)
+        for it in items:
+            it["oc_id"] = svc.resolve_many([it["url"]])[it["url"]]
+        svc.db.save_course(5057, "Pharma", items)
+        assert not opened, "Auflisten oeffnet keine Lektion"
+        rows = svc.db.course_rows(5057)
+        assert svc.row_view(rows[0])["transcript"] == "none" and "Noch nicht" in svc.row_view(rows[0])["note"]
+        orig_fetch, h5p.fetch = h5p.fetch, fetch
+        orig = vw.download
+        try:
+            assert app._video_lookup(ANNA, None, url) == "h5p-168325" and opened == [url]
+            assert app._video_lookup(BERT, 168325, None) == "h5p-168325" and len(opened) == 1
+            from mcp.server.mcpserver.exceptions import ToolError
+            try:
+                app._video_lookup(ANNA, 5, None)
+                raise AssertionError("Quiz ohne Video")
+            except ToolError as ex:
+                assert "kein abrufbares Video" in str(ex)
+            assert "kein abrufbares" not in json.dumps(svc.row_view(svc.db.course_rows(5057)[0]))
+            svc.db.enqueue("h5p-168325", 10)
+            assert not oc.pending(BERT) and oc.due(ANNA) == []
+            got = []
+
+            def seite(u, dest, headers=None, **kw):
+                dest.write_text("<html>Login</html>")
+            vw.download = seite                       # abgelaufene Sitzung -> Anmeldeseite statt Video
+            assert oc.fetch_pending(ANNA) == 0 and opened[-1] == "abgemeldet"
+            assert svc.db.video("h5p-168325")["status"] == "queued" and not list((tmp / "eingang").iterdir())
+            svc.db.x("UPDATE videos SET next_try=NULL")
+
+            def ok(u, dest, headers=None, **kw):
+                got.append((u, headers()))
+                shutil.copy(src, dest)
+            vw.download = ok
+            assert oc.fetch_pending(ANNA) == 1 and got == [(mp4, {"Cookie": "s=anna"})]
+            assert 3000 < svc.db.video("h5p-168325")["duration_ms"] < 6000
+            vw.download = None
+            vw.Worker(cfg, backend=FakeBackend(), wissen=wdb).run(once=True)
+        finally:
+            h5p.fetch, vw.download = orig_fetch, orig
+        assert svc.db.video("h5p-168325")["status"] == "done" and app._video_allowed(BERT, "h5p-168325")
+        hits = wdb.search("Guten Morgen", app._wissen_scopes(BERT, [], kick=False))
+        hit = app._hit(hits[0])
+        assert hit["full_transcript"]["args"]["url"] == url and hit["slides"]["args"] == {"url": url, "at": "00s"}, hit
+        n = len(wdb.db.execute("SELECT 1 FROM docs").fetchall())
+        vd.index_video(wdb, svc.db, "h5p-168325")
+        assert len(wdb.db.execute("SELECT 1 FROM docs").fetchall()) == n
+        vd.drop_transcript_index(wdb, "h5p-168325")
+        assert not wdb.db.execute("SELECT 1 FROM docs WHERE source='video'").fetchall()
 
 
 def test_fetch_limits_and_errors():

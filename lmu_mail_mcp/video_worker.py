@@ -105,6 +105,16 @@ def has_video(path: Path) -> bool:
     return _has_stream(path, "v")
 
 
+def media_seconds(path: Path) -> float:
+    """Dauer einer Video-/Tondatei; 0, wenn es keine ist"""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True, timeout=120)
+    try:
+        return float(r.stdout.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
 def to_wav(src: Path, dst: Path) -> float:
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
                         "-c:a", "pcm_s16le", str(dst)], capture_output=True, text=True, timeout=3600)

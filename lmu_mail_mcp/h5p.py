@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import urllib.request
 from collections import defaultdict
 
 from . import mwn
@@ -39,7 +40,7 @@ _TEXT_KEYS = {"text", "question", "questions", "title", "label", "description", 
               "solutionText", "introductionText", "word", "clue", "imageAltText", "tipLabel"}
 _SKIP_KEYS = {"l10n", "ui", "UI", "behaviour", "copyright", "metadata", "library", "subContentId", "override",
               "overallFeedback", "a11y", "currikiSettings", "confirmCheck", "confirmRetry", "scoreBarLabel",
-              "resultScreen", "texts", "endGame", "bookmarks", "endscreens"}
+              "textTracks", "resultScreen", "texts", "endGame", "bookmarks", "endscreens"}
 _NO_TITLE = {"", "untitled", "unbenannt", "text", "image", "ohne titel"}
 
 
@@ -192,6 +193,25 @@ class MoodleWeb:
                        lambda x: x.url.startswith(self.base) and "SAMLResponse" not in x.text)
         return h
 
+    def forget(self, ctx) -> None:
+        self._sess.pop(ctx.email.lower(), None)
+
+    def file_headers(self, ctx, url: str) -> dict:
+        """Cookie-Kopfzeile der Sitzung fuer eine Moodle-Datei (grosse Dateien laedt video_worker.download)."""
+        email = ctx.email.lower()
+        with self._locks[email]:
+            s = self._sess.get(email)
+            if not s or time.time() - s[1] > SESSION_TTL_S:
+                try:
+                    s = (self._login(ctx), time.time())
+                except (OSError, urllib.error.URLError, mwn.MwnError) as ex:
+                    raise H5PError(f"Anmeldung bei Moodle fehlgeschlagen ({str(ex)[:120] or type(ex).__name__}).")
+                self._sess[email] = s
+            req = urllib.request.Request(url)
+            s[0].jar.add_cookie_header(req)
+            c = req.get_header("Cookie")
+        return {"Cookie": c} if c else {}
+
     def page(self, ctx, url: str) -> tuple[mwn.Http, mwn.Resp]:
         if not url.startswith(self.base + "/"):
             raise H5PError("Keine Adresse von Med.Moodle.")
@@ -210,7 +230,13 @@ class MoodleWeb:
             raise H5PError("Moodle hat die LMU-Anmeldung im Web nicht uebernommen.")
 
 
-def fetch(web: MoodleWeb, ctx, url: str) -> dict:
+def media_files(web: MoodleWeb, videos: list[str]) -> list[str]:
+    """Video-/Tondateien, die in Moodle selbst liegen"""
+    return [u for u in videos if u.startswith(web.base + "/") and
+            re.search(r"\.(mp4|m4v|webm|mp3|m4a)$", urllib.parse.urlsplit(u).path, re.I)]
+
+
+def fetch(web: MoodleWeb, ctx, url: str, with_images: bool = True) -> dict:
     """Lektion laden -> {"title", "library", "text", "videos", "images": [bytes|None]}"""
     try:
         h, r = web.page(ctx, url)
@@ -219,7 +245,7 @@ def fetch(web: MoodleWeb, ctx, url: str) -> dict:
         p = parse_page(r.text)
         res = extract(p["params"], p["content_url"])
         files: list[bytes | None] = []
-        for u in res["images"][:MAX_IMAGES]:
+        for u in res["images"][:MAX_IMAGES] if with_images else []:
             data = None
             if u.startswith(web.base + "/"):            # nur Bilder aus Moodle selbst, nichts Fremdes nachladen
                 try:

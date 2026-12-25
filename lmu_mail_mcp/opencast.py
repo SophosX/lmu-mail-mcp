@@ -55,8 +55,9 @@ def acl_group(roles: list[str]) -> str:
 
 class OpencastService:
     def __init__(self, db: vd.VideoDB, inbox: str | Path, *, max_bytes: int = 25 * 10 ** 9, slides: bool = True,
-                 wissen=None):
+                 wissen=None, web=None):
         self.db = db
+        self.web = web                          # h5p.MoodleWeb fuer Videos aus interaktiven Lektionen
         self.wissen = wissen
         self.inbox = Path(inbox)
         self.max_bytes = max_bytes
@@ -159,6 +160,8 @@ class OpencastService:
 
     def known(self, ctx, oc_id: str) -> bool | None:
         """Gemerktes Ergebnis: True/False, None = (erneut) pruefen."""
+        if vd.is_h5p(oc_id):
+            return True
         a = self.db.access(user_key(ctx.email), oc_id)
         if a is None or time.time() - a["checked"] > (vd.ACCESS_MAX_AGE_S if a["ok"] else RECHECK_NO_S):
             return None
@@ -166,7 +169,7 @@ class OpencastService:
 
     def groups(self, ctx) -> list[str]:
         """Bereiche der Wissensbasis mit Transkripten, die diese Person sehen darf."""
-        return [vd.LOGIN_PREFIX + g for g in self.db.access_groups(user_key(ctx.email))]
+        return [vd.LOGIN_PREFIX + vd.H5P_GROUP] + [vd.LOGIN_PREFIX + g for g in self.db.access_groups(user_key(ctx.email))]
 
     # -- Laden
     def pending(self, ctx) -> list:
@@ -178,6 +181,45 @@ class OpencastService:
         if not jwt:
             raise OpencastError("Videodatei nicht abrufbar (keine Freigabe von Opencast).")
         return {"Authorization": f"Bearer {jwt}"}
+
+    def add_h5p(self, ctx, cmid: int, url: str, name: str) -> list[str]:
+        """Interaktive Lektion oeffnen und ihre Videos eintragen. -> Kennungen (auch von Opencast-Videos darin)"""
+        from . import h5p
+        d = h5p.fetch(self.web, ctx, url, with_images=False)
+        ids = [r[1] for r in map(vd.parse_ref, d["videos"]) if r and r[0] == "oc"]
+        if ids:
+            self.check(ctx, [("oc", x) for x in ids])
+            ids = [x for x in ids if self.db.video(x) is not None]
+        for i, uri in enumerate(h5p.media_files(self.web, d["videos"])):
+            oc = f"{vd.H5P_PREFIX}{cmid}" + (f"-{i + 1}" if i else "")
+            old = self.db.video(oc)
+            self.db.save_event({"status": "ok", "oc_id": oc, "title": name or d["title"], "read_group": vd.H5P_GROUP,
+                                "duration_ms": old["duration_ms"] if old else 0,
+                                "tracks": [{"uri": uri, "flavor": "presenter/delivery", "mimetype": "video/mp4"}]})
+            self.db.set_access(user_key(ctx.email), oc, True)
+            ids.append(oc)
+        self.db.set_map(url, ids[0] if ids else None, None if ids else "Lektion ohne abrufbares Video")
+        if ids:
+            self.db.set_link_video(url, ids[0])
+        return ids
+
+    def _headers(self, ctx, oc_id: str, uri: str) -> dict:
+        if not vd.is_h5p(oc_id):
+            return self._token(ctx, oc_id)
+        from .h5p import H5PError
+        try:
+            return self.web.file_headers(ctx, uri)
+        except H5PError as ex:
+            raise OpencastError(str(ex))
+
+    def _check_h5p_file(self, ctx, oc_id: str, path: Path) -> None:
+        """Ohne gueltige Sitzung liefert Moodle statt des Videos die Anmeldeseite; sonst Dauer nachtragen."""
+        from .video_worker import media_seconds
+        secs = media_seconds(path)
+        if not secs:
+            self.web.forget(ctx)
+            raise OpencastError("Moodle hat statt des Videos etwas anderes geliefert (Sitzung abgelaufen?).")
+        self.db.x("UPDATE videos SET duration_ms=? WHERE oc_id=?", (int(secs * 1000), oc_id))
 
     def _inbox_bytes(self) -> int:
         return sum(f.stat().st_size for f in self.inbox.glob("*") if f.is_file())
@@ -203,7 +245,9 @@ class OpencastService:
                         continue
                     part, dest = self.inbox / f"{oc}.{i}.teil", self.inbox / f"{oc}.{i}.mp4"
                     part.unlink(missing_ok=True)
-                    download(uri, part, headers=lambda: self._token(ctx, oc))
+                    download(uri, part, headers=lambda: self._headers(ctx, oc, uri))
+                    if vd.is_h5p(oc):
+                        self._check_h5p_file(ctx, oc, part)
                     part.replace(dest)
                     files.append(dest)
                 if not files:

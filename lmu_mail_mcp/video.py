@@ -52,6 +52,12 @@ MAX_DURATION_S = 4 * 3600
 META_MAX_AGE_S = 7 * 86400
 ACCESS_MAX_AGE_S = 30 * 86400      # so lange gilt ein mit eigenem Login bestaetigter Zugriff ohne neue Pruefung
 LOGIN_PREFIX = SCOPE + "-login:"
+# Videos in interaktiven Moodle-Lektionen (H5P, h5p.py): eigene Kennung statt Opencast-ID; geladen wird mit dem Moodle-Zugang
+# einer eingeschriebenen Person, sichtbar sind sie wie alle Moodle-Inhalte fuer alle angemeldeten Personen
+H5P_PREFIX = "h5p-"
+H5P_GROUP = "moodle"
+MOODLE = "https://www.med.moodle.elearning.lmu.de"
+_H5P_RE = re.compile(r"^https://www\.med\.moodle\.elearning\.lmu\.de/mod/hvp/(?:view|embed)\.php\?(?:[^#]*&)?id=(\d+)")
 
 _KEY = r"[A-Za-z0-9_-]{4,40}"
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -171,6 +177,21 @@ def valid_id(val: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_-]{4,40}", val or ""))
 
 
+def is_h5p(oc_id: str | None) -> bool:
+    return (oc_id or "").startswith(H5P_PREFIX)
+
+
+def h5p_cmid(url: str) -> int | None:
+    m = _H5P_RE.match((url or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def split_link(url: str) -> tuple[str, str]:
+    """Link auf eine Videostelle -> (Videoseite, Zeitangabe oder "")"""
+    m = re.match(r"^(.*?)[?&]t=([0-9hms]+)$", url or "")
+    return (m.group(1), m.group(2)) if m else (url, "")
+
+
 def is_video_scope(scope: str | None) -> bool:
     return scope == SCOPE or (scope or "").startswith(LOGIN_PREFIX)
 
@@ -261,6 +282,8 @@ def pick_fetch_tracks(tracks: list[dict], slides: bool = True) -> list[str]:
 
 
 def page_url(oc_id: str) -> str:
+    if is_h5p(oc_id):
+        return f"{MOODLE}/mod/hvp/view.php?id={oc_id[len(H5P_PREFIX):].split('-')[0]}"
     return f"{TOBIRA}/!v/:{oc_id}"
 
 
@@ -272,7 +295,7 @@ def tobira_t(seconds: float) -> str:
 
 
 def link_at(oc_id: str, seconds: float) -> str:
-    return f"{page_url(oc_id)}?t={tobira_t(seconds)}"
+    return f"{page_url(oc_id)}{'&' if is_h5p(oc_id) else '?'}t={tobira_t(seconds)}"
 
 
 def parse_ts(text: str) -> float | None:
@@ -376,6 +399,11 @@ def discover(sections: list[dict], extra_html: dict[int, str] | None = None) -> 
             if m.get("uservisible") is False:
                 continue
             mod, cmid, name = m.get("modname"), int(m.get("id") or 0), _first_line(m.get("name") or "")
+            if mod == "hvp" and cmid:           # interaktive Lektion: ob ein Video drin ist, zeigt erst das Oeffnen
+                items.append({"cmid": cmid, "url": f"{MOODLE}/mod/hvp/view.php?id={cmid}", "name": name or "Lektion",
+                              "section": secno, "section_name": secname, "topic": topic, "kind": "hvp", "vocab": [],
+                              "_block": block})
+                continue
             found = []
             if mod == "url":
                 for c in m.get("contents") or []:
@@ -668,8 +696,8 @@ class VideoDB:
                                      "v.read_group IS NOT NULL", (user, time.time() - ACCESS_MAX_AGE_S))]
 
     def access_due(self, user: str) -> list[str]:
-        return [r[0] for r in self.q("SELECT oc_id FROM video_access WHERE user=? AND ok=1 AND checked<? LIMIT 200",
-                                     (user, time.time() - ACCESS_MAX_AGE_S * 2 / 3))]
+        return [r[0] for r in self.q("SELECT oc_id FROM video_access WHERE user=? AND ok=1 AND checked<? AND "
+                                     "oc_id NOT GLOB 'h5p-*' LIMIT 200", (user, time.time() - ACCESS_MAX_AGE_S * 2 / 3))]
 
     def set_link_video(self, url: str, oc_id: str) -> None:
         self.set_map(url, oc_id)
@@ -918,7 +946,6 @@ def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, n
     """Transkript als Abschnitte (je ~2,5 min) in die Wissensbasis (scope 'video' bzw. 'video-login:...'); alte weg.
     Folientexte (Texterkennung) kommen in den Abschnitt, in dem die Folie erstmals gezeigt wird."""
     from .medien import slides_text_for
-    base = page_url(oc_id)
     label = name or clean_title(title) or "Video"
     head = f"{course} › {label}" if course else label
     urls = []
@@ -940,7 +967,7 @@ def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, n
                 wissen.db.execute("UPDATE docs SET modified=? WHERE url=?", (recorded, url))
     with wissen._lock:
         old = [r[0] for r in wissen.db.execute("SELECT url FROM docs WHERE source=? AND url LIKE ?",
-                                               (SCOPE, base.replace("%", "") + "?t=%"))]
+                                               (SCOPE, link_at(oc_id, 0).rsplit("=", 1)[0] + "=%"))]
         for u in old:
             if u not in urls:
                 wissen.db.execute("DELETE FROM docs WHERE url=?", (u,))
@@ -951,7 +978,7 @@ def index_transcript(wissen, oc_id: str, segments: list[list], *, course: str, n
 def drop_transcript_index(wissen, oc_id: str) -> None:
     with wissen._lock:
         wissen.db.execute("DELETE FROM docs WHERE source=? AND url LIKE ?",
-                          (SCOPE, page_url(oc_id).replace("%", "") + "?t=%"))
+                          (SCOPE, link_at(oc_id, 0).rsplit("=", 1)[0] + "=%"))
 
 
 def index_video(wissen, db: "VideoDB", oc_id: str) -> int:
@@ -994,6 +1021,8 @@ class VideoService:
     # -- Aufloesen (mit Zwischenspeicher)
     def oc_id_for(self, url: str, force: bool = False) -> str | None:
         m = self.db.mapped(url)
+        if h5p_cmid(url):                       # Lektion: erst bekannt, wenn sie jemand geoeffnet hat
+            return m["oc_id"] if m else None
         if m and not force and (m["oc_id"] or time.time() - (m["checked"] or 0) < 86400):
             return m["oc_id"]
         try:
@@ -1015,6 +1044,8 @@ class VideoService:
 
     def ensure_meta(self, oc_id: str, ref: tuple[str, str] | None = None, force: bool = False) -> sqlite3.Row | None:
         v = self.db.video(oc_id)
+        if is_h5p(oc_id):
+            return v
         if v is not None and not force and time.time() - (v["resolved_at"] or 0) < META_MAX_AGE_S:
             return v
         ev = fetch_event(ref or ("oc", oc_id))
@@ -1028,6 +1059,9 @@ class VideoService:
         todo = []
         for u in urls:
             m = self.db.mapped(u)
+            if h5p_cmid(u):
+                out[u] = m["oc_id"] if m else None
+                continue
             if m and (m["oc_id"] or time.time() - (m["checked"] or 0) < 86400):
                 out[u] = m["oc_id"]
             else:
@@ -1037,7 +1071,7 @@ class VideoService:
                 for u, oc in zip(todo, ex.map(lambda x: self._safe_oc(x), todo)):
                     out[u] = oc
         # Metadaten auffrischen (Dauer/Spuren), parallel
-        stale = sorted({oc for oc in out.values() if oc and (self.db.video(oc) is None or time.time() - (
+        stale = sorted({oc for oc in out.values() if oc and not is_h5p(oc) and (self.db.video(oc) is None or time.time() - (
             self.db.video(oc)["resolved_at"] or 0) > META_MAX_AGE_S)})
         if stale:
             with cf.ThreadPoolExecutor(6) as ex:
@@ -1072,6 +1106,12 @@ class VideoService:
         if not allowed:
             return {k: v for k, v in {"cmid": r["cmid"] or None, "name": r["name"], "url": r["url"],
                                       "transcript": "no_access"}.items() if v is not None}
+        if r["kind"] == "hvp" and not r["oc_id"]:
+            m = self.db.mapped(r["url"])
+            return {"cmid": r["cmid"], "name": r["name"], "url": r["url"], "type": "interaktive Lektion (H5P)",
+                    "transcript": "unavailable" if m else "none",
+                    "note": m["error"] if m else "Noch nicht geoeffnet - video_transkript(cmid) prueft, ob ein Video "
+                                                 "enthalten ist. Fragen und Texte: lmu_wissen_seite(url)."}
         status = r["status"] or ("unavailable" if not r["oc_id"] else "new")
         if not r["oc_id"]:
             m = self.db.mapped(r["url"])
@@ -1102,7 +1142,7 @@ class VideoService:
         if v["status"] in ACTIVE:
             d.update(self.db.eta(oc_id, self.default_rtf))
             if v["access"] == "login" and not v["local"]:
-                d["phase"] = "wird mit deiner LMU-Anmeldung von Opencast geladen"
+                d["phase"] = "wird mit deiner LMU-Anmeldung geladen"
             elif v["phase"]:
                 d["phase"] = {"download": "Video wird geladen", "ready": "wartet auf Transkription",
                               "transcribe": "wird transkribiert"}.get(v["phase"], v["phase"])
@@ -1215,5 +1255,6 @@ class VideoService:
         if start + max_chars < len(text):
             res["next_offset"] = start + max_chars
             res["text_truncated"] = True
-        res["timestamps"] = "[mm:ss] vor jedem Absatz; Link mit Zeitstempel: video_page + '?t=12m30s'"
+        res["timestamps"] = "[mm:ss] vor jedem Absatz; Link mit Zeitstempel: video_page + " + (
+            "'&t=12m30s'" if is_h5p(oc_id) else "'?t=12m30s'")
         return res
