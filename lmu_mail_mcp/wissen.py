@@ -592,20 +592,22 @@ _EXPORT = {"application/vnd.google-apps.document": "text/plain",
                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
 
 
-# Google-API-Schluessel sind auf die IPv4-Adresse des Servers beschraenkt -> googleapis.com immer per IPv4
+# Google-API-Schluessel sind auf die IPv4-Adresse des Servers beschraenkt -> googleapis.com immer per IPv4.
+# Alle anderen: IPv4 zuerst, IPv6 nur als Rueckfall. urllib probiert die Adressen der Reihe nach mit vollem Zeitlimit;
+# antwortet ein Server ueber IPv6 nicht (Med.Moodle am 2026-12-25), haengt sonst jeder Aufruf 60 s.
 import socket as _socket  # noqa: E402
 _orig_getaddrinfo = _socket.getaddrinfo
 
 
-def _getaddrinfo_v4_for_google(host, *args, **kwargs):
+def _getaddrinfo_v4_zuerst(host, *args, **kwargs):
     res = _orig_getaddrinfo(host, *args, **kwargs)
     if isinstance(host, str) and host.endswith("googleapis.com"):
         v4 = [r for r in res if r[0] == _socket.AF_INET]
         return v4 or res
-    return res
+    return sorted(res, key=lambda r: r[0] != _socket.AF_INET)
 
 
-_socket.getaddrinfo = _getaddrinfo_v4_for_google
+_socket.getaddrinfo = _getaddrinfo_v4_zuerst
 
 
 def google_key() -> str | None:

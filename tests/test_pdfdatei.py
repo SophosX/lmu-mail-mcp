@@ -1,4 +1,4 @@
-"""Offline-Tests: gleichzeitige PDF-Zugriffe und Text alter PowerPoint-/Word-Dateien (kein Netz noetig).
+"""Offline-Tests: gleichzeitige PDF-Zugriffe, Text alter PowerPoint-/Word-Dateien, IPv4 zuerst (kein Netz noetig).
 
 Ausfuehren:  /opt/lmu-mail-mcp/venv/bin/python /opt/lmu-mail-mcp/tests/test_pdfdatei.py
 """
@@ -158,6 +158,22 @@ def test_privater_dateitext_bleibt_privat():
                           kind="dateiinhalt", text="geheime Liste")
         r = app.doc_live(ctx, DOC, None, 5000)
         assert "geheim" not in str(r)
+
+
+def test_ipv4_zuerst():
+    """Antwortet ein Server ueber IPv6 nicht, darf nicht jeder Aufruf erst dessen Zeitlimit abwarten."""
+    import socket
+    v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0))
+    v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+    alt = wis._orig_getaddrinfo
+    try:
+        wis._orig_getaddrinfo = lambda host, *a, **kw: [v6, v4]
+        assert socket.getaddrinfo("www.med.moodle.elearning.lmu.de", 443) == [v4, v6]
+        assert socket.getaddrinfo("www.googleapis.com", 443) == [v4]
+        wis._orig_getaddrinfo = lambda host, *a, **kw: [v6]
+        assert socket.getaddrinfo("nur-v6.example.org", 443) == [v6]
+    finally:
+        wis._orig_getaddrinfo = alt
 
 
 if __name__ == "__main__":
