@@ -414,11 +414,10 @@ def extract_html(url: str, page: str) -> tuple[str, str, list[str]]:
 
 def extract_pdf(data: bytes) -> tuple[str, str]:
     try:
-        import pypdfium2 as pdfium
-        pdf = pdfium.PdfDocument(data)
-        title = (pdf.get_metadata_dict().get("Title") or "").strip()
-        text = "\n".join(pdf[i].get_textpage().get_text_range() for i in range(min(len(pdf), 300)))
-        pdf.close()
+        from .pdfdatei import offen
+        with offen(data) as pdf:
+            title = (pdf.get_metadata_dict().get("Title") or "").strip()
+            text = "\n".join(pdf[i].get_textpage().get_text_range() for i in range(min(len(pdf), 300)))
         if text.strip():
             return title, text.replace("\r\n", "\n").replace("\r", "\n")
     except Exception:

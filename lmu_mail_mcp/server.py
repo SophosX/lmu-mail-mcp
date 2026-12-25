@@ -876,9 +876,13 @@ class App:
             raise LookupError("Diese Seite/Datei gibt es bei der Quelle nicht mehr (aus dem Index entfernt).")
         row = fresh or row
         text = row["text"] or ""
+        inhalt, seiten = self._datei_inhalt(ctx, row)
+        if inhalt:
+            text = f"{text}\n\n{inhalt}".strip()
         dl = wis.drive_download_url(row["url"])
         res = {"url": row["url"], "title": row["title"], "collection": row["source"], "type": row["kind"],
                **({"download_url": dl} if dl else {}),
+               **({"pages_and_images": seiten} if seiten else {}),
                "scope": row["scope"], "document_date": row["modified"] or None,
                "live_check": {"updated": "jetzt live geholt - Inhalt war geaendert",
                               "unchanged": "jetzt live geprueft - unveraendert",
@@ -900,6 +904,64 @@ class App:
         return res
 
     # ------------------------------------------------------------------ Bilder aus Moodle-Dateien
+    def _datei_inhalt(self, ctx: GrantCtx, row) -> tuple[str, dict]:
+        """Zum Dokument gehoerende Dateien im Zwischenspeicher -> (Text, Hinweis auf Seiten/Bilder). Text nur, wenn der
+        Eintrag selbst keinen haben kann (alte .ppt/.pps/.doc: Text entsteht erst bei der Umwandlung)."""
+        if self.medien is None or row["kind"] == "altfrage":
+            return "", {}
+        files = self.medien.files_for(row["url"])
+        if not files:
+            return "", {}
+        allowed = set(self._wissen_scopes(ctx, [], kick=False))
+        parts: list[str] = []
+        pages = images = 0
+        waiting = False
+        for f in files:
+            if f["status"] == "done":
+                pages += f["pages"] or 0
+                images += len(json.loads(f["images"] or "[]"))
+            if row["kind"] == "dateiinhalt" or not (f["filename"] or "").lower().endswith(md.TEXTLESS_EXT):
+                continue
+            m = self.wissen.get(f["url"] + md.MEDIA_SUFFIX)
+            if m and m["scope"] in allowed:
+                parts.append(m["text"] or "")
+            elif f["status"] != "done":
+                self.medien.request(f["url"])
+                waiting = True
+        hint = {"pages": pages, "images": images,
+                "hint": "Folien/Seiten und Abbildungen ansehen: datei_bilder(url) fuer die Uebersicht, "
+                        "datei_bilder(url, seite=N) bzw. datei_bilder(url, bild=N)."} if pages else {}
+        if waiting:
+            hint["note"] = "Der Text dieser Datei wird gerade aufbereitet - bitte gleich erneut aufrufen."
+        return "\n\n".join(parts), hint
+
+    def _moodle_datei_text(self, res: dict, file_url: str, student_id: str | None, search: str | None,
+                           max_chars: int) -> dict:
+        """moodle_read_file: Dateityp ohne direkt lesbaren Text (.ppt, .pps, .doc) -> Text der umgewandelten Fassung.
+        Der Zugriff ist geprueft: Die Datei wurde gerade mit dem Zugang der Person geladen."""
+        f = self.medien.file(file_url) if self.medien is not None and res.get("extract_error") else None
+        if f is None:
+            return res
+        pdf = md.pdf_for(f)
+        if pdf is None:
+            self.medien.request(f["url"])
+            return {**res, "note": "Die Datei wird gerade umgewandelt - bitte in einer Minute erneut aufrufen."}
+        texts = md.page_texts(pdf)
+        text = "\n\n".join(f"[Seite {i}]\n{t}" for i, t in enumerate(texts, 1) if t)
+        text, finfo = ocm.filter_student_rows(text, student_id)
+        res = {k: v for k, v in res.items() if k != "extract_error"}
+        res["pages"] = len(texts)
+        if finfo["student_list"]:
+            res.update({k: v for k, v in finfo.items() if k != "student_list"})
+        if search:
+            words = search.lower().split()
+            res["search"] = search
+            res["matching_lines"] = [ln for ln in text.splitlines() if all(w in ln.lower() for w in words)][:200]
+            return res
+        res["text"] = text[:max_chars]
+        res["text_truncated"] = len(text) > max_chars
+        return res
+
     def _datei_bilder(self, ctx: GrantCtx, url: str, seite: int | None, bild: int | None,
                       datei: int) -> tuple[dict, bytes | None]:
         """-> (Antwort, JPEG oder None). Zugriff wie bei der Suche: Moodle-Dokumente aller Kurse, private nur fuer
@@ -1808,9 +1870,12 @@ class App:
             max_chars: Annotated[int, Field(ge=500, le=200000)] = 40000,
         ) -> Any:
             """Read a Med.Moodle file or page as text (PDF, Word, PowerPoint, HTML pages, text). Lists with other
-            students' ID numbers are filtered to the user's own row."""
+            students' ID numbers are filtered to the user's own row. Text only - to see slides, figures and imaging
+            use datei_bilder."""
             def fn(ctx):
-                return self.moodle.read_file(ctx, file_url, self._student_id(ctx, student_id), search, max_chars)
+                sid = self._student_id(ctx, student_id)
+                res = self.moodle.read_file(ctx, file_url, sid, search, max_chars)
+                return self._moodle_datei_text(res, file_url, sid, search, max_chars)
             return await self._moodle("moodle_read_file", {"file": file_url.rsplit("/", 1)[-1][:60]}, fn)
 
         @mcp.tool(annotations=RO, structured_output=False)
@@ -2307,7 +2372,8 @@ class App:
             max_chars: Annotated[int, Field(ge=500, le=200000)] = 30000,
         ) -> Any:
             """Full text of a page/PDF from the LMU knowledge base (as indexed, with date). Only sources the user
-            may access (public, OC info if they have OC access, all indexed Moodle courses)."""
+            may access (public, OC info if they have OC access, all indexed Moodle courses). Text only - to see
+            slides, figures and imaging (MRI, histology, ECG) use datei_bilder with the same URL."""
             g, ctx, client_label = self._grant_ctx(SCOPE_READ)
             try:
                 res = await anyio.to_thread.run_sync(lambda: self.doc_live(ctx, url, search, max_chars))

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 
 from . import mwn
 from .kalender import OC_BASE, OC_HOST, OC_LOGIN
+from .pdfdatei import offen
 from .mailbox import html_to_text
 
 logging.getLogger("pypdf").setLevel(logging.CRITICAL)  # sehr lange Warnungen bei exotischen PDFs
@@ -311,7 +312,6 @@ def _visible(text: str) -> int:
 
 def _ocr_pdf(src, n: int, budget_s: float) -> tuple[str, dict]:
     """Seiten als Graustufenbild rendern und mit tesseract lesen. -> (Text, Statusinfo)."""
-    import pypdfium2 as pdfium
     st: dict = {"noetig": True, "seiten": 0, "von": n, "abgebrochen": None, "sekunden": 0}
     if budget_s <= 0 or not ocr_available():
         st["abgebrochen"] = "aus"
@@ -326,38 +326,33 @@ def _ocr_pdf(src, n: int, budget_s: float) -> tuple[str, dict]:
     if shutil.which("nice"):
         cmd = ["nice", "-n", "10"] + cmd
     try:
-        pdf = pdfium.PdfDocument(src)
-        try:
-            for i in range(min(n, OCR_MAX_PAGES)):
-                left = budget_s - (time.monotonic() - t0)
-                if left < 3:
-                    st["abgebrochen"] = "zeit"
-                    break
+        for i in range(min(n, OCR_MAX_PAGES)):
+            left = budget_s - (time.monotonic() - t0)
+            if left < 3:
+                st["abgebrochen"] = "zeit"
+                break
+            with offen(src) as pdf:      # je Seite oeffnen: waehrend tesseract liest, ist PDFium fuer andere frei
                 page = pdf[i]
-                try:
-                    w, h = page.get_size()
-                    scale = min(200 / 72, 3000 / max(w, h, 1))
-                    img = page.render(scale=scale, grayscale=True).to_pil()
-                finally:
-                    page.close()
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                del img
-                try:
-                    r = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, env=env,
-                                       timeout=max(5.0, min(left, 180.0)))
-                except subprocess.TimeoutExpired:
-                    st["abgebrochen"] = "zeit"
-                    break
-                txt = r.stdout.decode("utf-8", "replace").strip()
-                if txt:
-                    parts.append(f"--- Seite {i + 1} ---\n{txt}")
-                st["seiten"] = i + 1
-            else:
-                if n > OCR_MAX_PAGES:
-                    st["abgebrochen"] = "seitenlimit"
-        finally:
-            pdf.close()
+                w, h = page.get_size()
+                scale = min(200 / 72, 3000 / max(w, h, 1))
+                img = page.render(scale=scale, grayscale=True).to_pil().copy()
+                page.close()
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            del img
+            try:
+                r = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, env=env,
+                                   timeout=max(5.0, min(left, 180.0)))
+            except subprocess.TimeoutExpired:
+                st["abgebrochen"] = "zeit"
+                break
+            txt = r.stdout.decode("utf-8", "replace").strip()
+            if txt:
+                parts.append(f"--- Seite {i + 1} ---\n{txt}")
+            st["seiten"] = i + 1
+        else:
+            if n > OCR_MAX_PAGES:
+                st["abgebrochen"] = "seitenlimit"
     finally:
         _OCR_LOCK.release()
         st["sekunden"] = round(time.monotonic() - t0, 1)
@@ -399,9 +394,7 @@ def pdf_text(src, ocr_s: float = 0, meta: dict | None = None) -> tuple[str, int]
 
 def _pdf_text_layer(src) -> tuple[str, int]:
     try:
-        import pypdfium2 as pdfium
-        pdf = pdfium.PdfDocument(src)
-        try:
+        with offen(src) as pdf:
             n = len(pdf)
             parts = []
             for i in range(min(n, MAX_PDF_PAGES)):
@@ -410,13 +403,11 @@ def _pdf_text_layer(src) -> tuple[str, int]:
                 parts.append(tp.get_text_range())
                 tp.close()
                 page.close()
-        finally:
-            pdf.close()
         text = "\n".join(parts).replace("\r\n", "\n").replace("\r", "\n")
         if text.strip():
             return text, n
-    except Exception:  # noqa: BLE001 - Rueckfall auf pypdf
-        pass
+    except Exception as ex:  # noqa: BLE001 - Rueckfall auf pypdf
+        log.warning("PDFium: %s: %s - Rueckfall auf pypdf", type(ex).__name__, str(ex)[:120])
     import logging as _lg
     _lg.getLogger("pypdf").setLevel(_lg.ERROR)
     from pypdf import PdfReader

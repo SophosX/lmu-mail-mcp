@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .pdfdatei import offen
+
 log = logging.getLogger(__name__)
 
 DB_PATH = "/var/lib/lmu-mail-mcp/medien.db"
@@ -352,58 +354,44 @@ def to_pdf(src: str | Path, work: str | Path, timeout: float = 600) -> Path:
 
 
 def pdf_pages(pdf: str | Path) -> int:
-    import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(str(pdf))
-    try:
+    with offen(pdf) as doc:
         return len(doc)
-    finally:
-        doc.close()
 
 
 def page_texts(pdf: str | Path, max_pages: int = 2000) -> list[str]:
-    import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(str(pdf))
     out = []
-    try:
+    with offen(pdf) as doc:
         for i in range(min(len(doc), max_pages)):
             pg = doc[i]
             tp = pg.get_textpage()
             out.append((tp.get_text_range() or "").replace("\r", "").strip())
             tp.close()
             pg.close()
-    finally:
-        doc.close()
     return out
 
 
 def render_page(pdf: str | Path, page: int, width: int = 1400) -> tuple[bytes, int, int]:
     """Seite (1-basiert) als JPEG; Hoch- und Querformat auf hoechstens width x 1.5*width begrenzt."""
-    import pypdfium2 as pdfium
-    doc = pdfium.PdfDocument(str(pdf))
-    try:
+    with offen(pdf) as doc:
         if not 1 <= page <= len(doc):
             raise MediaError(f"Seite {page} gibt es nicht (1-{len(doc)}).")
         pg = doc[page - 1]
         w, h = pg.get_size()
         scale = min(width / max(1.0, w), width * 1.5 / max(1.0, h), 4.0)
-        img = pg.render(scale=scale).to_pil()
+        img = pg.render(scale=scale).to_pil().copy()      # eigene Kopie, unabhaengig vom PDFium-Speicher
         pg.close()
-    finally:
-        doc.close()
     return jpeg_bytes(img, max_side=2100, quality=80), img.width, img.height
 
 
 def extract_images(pdf: str | Path, out_dir: str | Path, max_images: int = MAX_IMAGES) -> tuple[list[dict], int]:
     """Eingebettete Bilder -> JPEGs. Gleiche Bilder einmal (mit allen Seiten); Bilder auf >= 3 Seiten (Logo,
     Hintergrund) und seitenfuellende Bilder ohne eigenen Inhalt (Scan-Seiten) weglassen. -> (Bilder, Seitenzahl)"""
-    import pypdfium2 as pdfium
     import pypdfium2.raw as raw
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    doc = pdfium.PdfDocument(str(pdf))
     found: dict[str, dict] = {}
     order: list[str] = []
-    try:
+    with offen(pdf) as doc:
         pages = len(doc)
         for i in range(pages):
             pg = doc[i]
@@ -444,8 +432,6 @@ def extract_images(pdf: str | Path, out_dir: str | Path, max_images: int = MAX_I
                 found[key] = {"sha": key, "pages": [i + 1], "w": w, "h": h}
                 order.append(key)
             pg.close()
-    finally:
-        doc.close()
     items = []
     for key in order:
         it = found[key]
